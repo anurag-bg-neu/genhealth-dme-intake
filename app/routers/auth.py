@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.config import Settings
@@ -17,12 +18,14 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
 def register(body: UserCreate, session: Session = Depends(get_session)) -> User:
-    email = body.email.lower()
-    if session.exec(select(User).where(User.email == email)).first():
-        raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
-    user = User(email=email, password_hash=hash_password(body.password))
+    # The unique index on email decides, so two concurrent sign-ups can't both pass.
+    user = User(email=body.email.lower(), password_hash=hash_password(body.password))
     session.add(user)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered") from None
     session.refresh(user)
     return user
 

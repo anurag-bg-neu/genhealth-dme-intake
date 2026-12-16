@@ -26,11 +26,46 @@ def test_create_partial_order_needs_review(client, alice):
     assert r.json()["status"] == "needs_review"
 
 
-def test_client_cannot_set_status_or_issues(client, alice):
-    payload = {"status": "complete", "issues": [{"field": "x", "code": "y"}], "owner_id": 99}
+def test_client_cannot_set_status_issues_or_owner_on_create(client, alice, bob):
+    bob_id = _user_id(client, "bob@example.com")
+    payload = {
+        **FULL,
+        "status": "needs_review",
+        "issues": [{"field": "x", "code": "y"}],
+        "owner_id": bob_id,
+        "id": 999,
+    }
     body = client.post("/orders", json=payload, headers=alice).json()
-    assert body["status"] == "needs_review"
+    assert body["status"] == "complete"
     assert body["issues"] == []
+    assert body["id"] != 999
+    assert client.get(f"/orders/{body['id']}", headers=alice).status_code == 200
+    assert client.get(f"/orders/{body['id']}", headers=bob).status_code == 404
+
+
+def test_client_cannot_set_status_issues_or_owner_on_patch(client, alice, bob):
+    bob_id = _user_id(client, "bob@example.com")
+    oid = client.post("/orders", json={"patient_first_name": "Jane"}, headers=alice).json()["id"]
+    r = client.patch(
+        f"/orders/{oid}",
+        json={"status": "complete", "issues": [], "owner_id": bob_id, "id": oid + 100},
+        headers=alice,
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == oid
+    assert body["status"] == "needs_review"
+    assert client.get(f"/orders/{oid}", headers=alice).status_code == 200
+    assert client.get(f"/orders/{oid}", headers=bob).status_code == 404
+
+
+def _user_id(client, email: str) -> int:
+    from sqlmodel import Session, select
+
+    from app.models import User
+
+    with Session(client.app.state.engine) as s:
+        return s.exec(select(User).where(User.email == email)).one().id
 
 
 def test_get_list_patch_delete(client, alice):

@@ -74,7 +74,7 @@ def validate_npi(raw: object) -> Result:
     if _blank(raw):
         return Result(None, IssueCode.missing)
     npi = re.sub(r"[\s-]", "", str(raw))  # separators only, no other repair
-    if not re.fullmatch(r"\d{10}", npi):
+    if not re.fullmatch(r"[0-9]{10}", npi):  # ASCII only: \d also matches other scripts' digits
         return Result(None, IssueCode.invalid_format)
     if _npi_check_digit(npi[:9]) != int(npi[9]):
         return Result(None, IssueCode.invalid_npi_checksum)
@@ -126,6 +126,8 @@ def _looks_like_ocr_noise(text: str) -> bool:
 
 def _parse_date(text: str) -> date | None:
     for fmt in DOB_FORMATS:
+        if fmt == "%Y%m%d" and not re.fullmatch(r"[0-9]{8}", text):
+            continue  # strptime reads "1950112" as Nov 2 or Jan 12 by guessing
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
@@ -173,8 +175,32 @@ CREDENTIALS = frozenset(
 )  # fmt: skip
 
 
+# Credentials that are also real surnames (Do, Co, Pa ...).
+SURNAME_LIKE_CREDENTIALS = frozenset({"DO", "CO", "PA", "PT", "OD", "DC", "MS", "OT"})
+
+
 def _is_credential(token: str) -> bool:
     return re.sub(r"[.\-]", "", token).upper() in CREDENTIALS
+
+
+def _reads_as_credential(token: str, caps_mean_credential: bool) -> bool | None:
+    """True for a credential, False for a name, None when it can't be told apart.
+
+    A surname-like credential ("DO") counts only when dotted ("D.O.") or written in
+    capitals where capitals stand out (after a comma, or after a mixed-case name).
+    "Do" in title case is a surname.
+    """
+    if not _is_credential(token):
+        return False
+    if re.sub(r"[.\-]", "", token).upper() not in SURNAME_LIKE_CREDENTIALS or "." in token:
+        return True
+    if token.isupper():
+        return True if caps_mean_credential else None
+    return False
+
+
+class _Ambiguous(Exception):
+    pass
 
 
 def _strip_credentials(name: str) -> str:
@@ -182,15 +208,22 @@ def _strip_credentials(name: str) -> str:
 
     After a comma, a part is dropped only if every token in it is a credential, so
     "Smith, John" is kept. Without a comma, a trailing credential is dropped only
-    while at least 2 tokens remain, so the surname in "John Do" is kept.
+    while at least 2 tokens remain, so the surname in "John Do" is kept. An all-caps
+    name ending in a surname-like credential ("MINH ANH DO") raises `_Ambiguous`.
     """
     parts = [p.strip() for p in name.split(",")]
-    while len(parts) > 1 and all(_is_credential(t) for t in parts[-1].split()):
+    while len(parts) > 1 and all(_reads_as_credential(t, True) for t in parts[-1].split()):
         parts.pop()
     if len(parts) > 1:
         return ", ".join(parts)
     tokens = parts[0].split()
-    while len(tokens) > 2 and _is_credential(tokens[-1]):
+    while len(tokens) > 2:
+        mixed_case = any(c.islower() for c in " ".join(tokens[:-1]))
+        verdict = _reads_as_credential(tokens[-1], mixed_case)
+        if verdict is None:
+            raise _Ambiguous
+        if not verdict:
+            break
         tokens.pop()
     return " ".join(tokens)
 
@@ -215,7 +248,10 @@ def validate_patient_name(raw: object) -> Result:
 def validate_provider_name(raw: object) -> Result:
     if _blank(raw):
         return Result(None, IssueCode.missing)
-    name = _strip_credentials(" ".join(str(raw).split()))
+    try:
+        name = _strip_credentials(" ".join(str(raw).split()))
+    except _Ambiguous:
+        return Result(None, IssueCode.ambiguous)
     if not name or all(_is_credential(t) for t in name.replace(",", " ").split()):
         return Result(None, IssueCode.invalid_format)
     return _check_name(name, PROVIDER_NAME_MAX, extra_chars=",")
@@ -226,19 +262,25 @@ def validate_provider_name(raw: object) -> Result:
 PATIENT_NAME_FIELDS = ("patient_first_name", "patient_last_name")
 
 
+GENERATIONAL_SUFFIXES = frozenset({"JR", "SR", "II", "III", "IV"})
+
+
 def _is_initial(token: str) -> bool:
     return len(token.rstrip(".")) == 1 and token[0].isalpha()
 
 
 def split_last_first(raw: str) -> tuple[str, str] | None:
     """Split "DOE, JANE M" into ("JANE", "DOE"). Returns None unless there is exactly one
-    comma with text on both sides. A trailing middle initial is dropped from the first
-    name, but a lone initial is kept as the first name. Case is kept as written.
+    comma with text on both sides, and the text after it is more than a suffix (Jr, III).
+    A trailing middle initial is dropped from the first name, but a lone initial is kept
+    as the first name. Case is kept as written.
     """
     parts = [" ".join(p.split()) for p in raw.split(",")]
     if len(parts) != 2 or not all(parts):
         return None
     last, first = parts
+    if all(t.rstrip(".").upper() in GENERATIONAL_SUFFIXES for t in first.split()):
+        return None  # "Smith, Jr." is a suffix, not a first name
     tokens = first.split()
     if len(tokens) > 1 and _is_initial(tokens[-1]):
         tokens.pop()

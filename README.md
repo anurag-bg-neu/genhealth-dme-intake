@@ -142,10 +142,10 @@ Gemini only reads the document. Python code decides whether each value is valid.
 
 1. **Gemini reads.** For each field, Gemini returns the text exactly as written, the line it came from and the page number. The instructions tell it to pick the ordering provider, never the referring one, to copy text without fixing it, and to return nothing when a value is missing, unclear or conflicting.
 2. **Python checks.** The checks always give the same answer for the same input:
-   - **Names** may contain letters, spaces, apostrophes, hyphens and periods, so `O'Brien`, `Smith-Jones` and `José` all pass. Digits and other symbols fail. Credentials such as MD, DPM, NP and PA-C are removed from the provider's name.
-   - **A patient name written as `LAST, FIRST`**, such as `DOE, JANE M`, in either name field fills both: last name `DOE`, first name `JANE`. A trailing middle initial is dropped, and the case is kept as written. If the other name field disagrees (ignoring case), that field is left empty with an `ambiguous` issue instead of picking one. A name with more than one comma, or nothing on one side of it, fails as `invalid_format`.
-   - **Date of birth** must be a real date written month first, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-first dates like `25/12/1950` and two-digit years like `04/02/50` are rejected rather than guessed. Dates in the future or more than 120 years ago are rejected too. Stray spaces around the separators, as in `03 / 14 / 1961`, are removed. A date with letters where digits belong, such as `O3/14/1961` (letter O) or `03/l4/1961` (letter l), is flagged as `ocr_suspect`: the letters are never swapped for digits.
-   - **NPI** must be 10 digits with a valid check digit. Spaces and dashes are removed, and nothing else is changed.
+   - **Names** may contain letters, spaces, apostrophes, hyphens and periods, so `O'Brien`, `Smith-Jones` and `José` all pass. Digits and other symbols fail. Credentials such as MD, DPM, NP and PA-C are removed from the provider's name. Some credentials are also surnames (DO, CO, PA, PT, OD, DC, MS, OT). At the end of a name without a comma, such a token is removed only when it is dotted (`D.O.`) or in capitals after a mixed-case name (`John Smith DO`). Written as a name (`Minh Anh Do`) it is kept. In an all-capitals name (`MINH ANH DO`) it can't be told apart, so the field is left empty with an `ambiguous` issue.
+   - **A patient name written as `LAST, FIRST`**, such as `DOE, JANE M`, in either name field fills both: last name `DOE`, first name `JANE`. A trailing middle initial is dropped, and the case is kept as written. If the other name field disagrees (ignoring case), that field is left empty with an `ambiguous` issue instead of picking one. A name with more than one comma, or nothing on one side of it, fails as `invalid_format`. So does a name where only a suffix follows the comma (`Smith, Jr.`, `King, III`): the suffix is never taken as a first name.
+   - **Date of birth** must be a real date written month first, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-first dates like `25/12/1950` and two-digit years like `04/02/50` are rejected rather than guessed. Dates in the future or more than 120 years ago are rejected too. A date with no separators must have exactly 8 digits (`19500402`), since `1950112` could be November 2 or January 12. Stray spaces around the separators, as in `03 / 14 / 1961`, are removed. A date with letters where digits belong, such as `O3/14/1961` (letter O) or `03/l4/1961` (letter l), is flagged as `ocr_suspect`: the letters are never swapped for digits.
+   - **NPI** must be 10 digits (0-9 only, not digits from other scripts) with a valid check digit. Spaces and dashes are removed, and nothing else is changed.
 3. **A value that fails is never fixed.** The field is saved empty, and the order gets an issue `{field, code, raw_value, evidence, page}` that keeps the original text. Long text in an issue is cut to 500 characters, and a page number outside the document is dropped.
 4. **Status is worked out, never set.** An order is `complete` only when all five fields have values and there are no issues. Otherwise it is `needs_review`.
 
@@ -160,7 +160,7 @@ Uploads and manual entry behave differently on purpose. An upload with bad value
 | `invalid_npi_checksum` | 10 digits, but the check digit is wrong |
 | `implausible_date` | Date of birth is in the future or more than 120 years ago |
 | `ocr_suspect` | Date of birth has letters where digits belong, such as `O3/14/1961`, likely a scanning error. Not corrected |
-| `ambiguous` | A `LAST, FIRST` patient name disagrees with the other name field |
+| `ambiguous` | A `LAST, FIRST` patient name disagrees with the other name field, or an all-capitals provider name ends in a token that could be a credential or a surname, such as `MINH ANH DO` |
 
 Other conflicting values aren't flagged as `ambiguous`. When a document gives conflicting values, Gemini is told to return nothing, so the field shows up as `missing`.
 
@@ -170,25 +170,28 @@ Every error has the same shape, `{"code": "...", "detail": "..."}`. Errors never
 
 | Status | `code` | When |
 |---|---|---|
+| `400` | `bad_request` | An upload's `Content-Length` header is not a number |
 | `401` | `unauthorized` | No token, a bad or expired token, or a wrong email or password |
 | `404` | `not_found` | The order doesn't exist or belongs to someone else. Another user's order returns 404, never 403, so you can't tell whether it exists |
-| `409` | `conflict` | The email is already registered (case doesn't matter) |
-| `413` | `content_too_large` | The file is over 14 MB |
+| `409` | `conflict` | The email is already registered (case doesn't matter). Two sign-ups at once with the same email also give one `409`, not a server error |
+| `411` | `length_required` | An upload was sent without `Content-Length` (chunked) |
+| `413` | `content_too_large` | The file is over 14 MB. An upload body over 14 MB plus 64 KB is refused from its `Content-Length`, before the body is read and before the token is checked |
 | `415` | `unsupported_media_type` | The file is not a PDF. The service checks the file's contents, not its name or declared type |
 | `422` | `validation_error` | The request body or a query value (such as `?status=`) is invalid, the file is missing, or a `POST`/`PATCH` value fails a check. `detail` lists every failing field, with its issue code |
 | `422` | `unprocessable_content` | The PDF is empty, encrypted, unreadable, has no pages or has more than 50 pages |
 | `502` | `bad_gateway` | Gemini returned a reply that doesn't match the expected format, or rejected the request |
 | `503` | `service_unavailable` | `GEMINI_API_KEY` is not set, or Gemini is unavailable or rate-limited after a retry |
 | `504` | `gateway_timeout` | Gemini didn't answer within 60 seconds |
+| `500` | `internal_server_error` | An unexpected server error, such as a database failure. Nothing is saved, and the log records only the error type. Database errors never include the values sent |
 
-Once a key is set, the file is checked before Gemini is called. Without a key, every upload returns `503` before any file check, so the `413`, `415` and `422` file errors only appear with a key. When Gemini fails, nothing is saved. A rate limit or server error from Gemini gets one retry, two attempts in all.
+Once a key is set, the file is checked before Gemini is called. The `Content-Length` checks (`400`, `411`, the early `413`) come first in every case. Without a key, every other upload returns `503` before any file check, so the `413`, `415` and `422` file errors only appear with a key. When Gemini fails, nothing is saved. A rate limit or server error from Gemini gets one retry, two attempts in all.
 
 ## Tests
 
 The tests need no API key and no network:
 
 ```bash
-uv run pytest       # 207 tests
+uv run pytest       # 240 tests
 uv run ruff check   # lint
 ```
 
@@ -201,7 +204,8 @@ The tests never read `.env`, block every network connection, use a fresh in-memo
 - the upload flow
 - every error code in the table
 - the retry and timeout rules
-- that logs contain no patient data
+- that logs contain no patient data, including when the database fails
+- token edge cases: expired, no expiry, unsigned, and a user that no longer exists
 
 The one thing they don't cover is what the real Gemini reads from a real PDF. I checked that by hand with the sample above.
 
@@ -229,7 +233,15 @@ More detail is in [docs/decisions.md](docs/decisions.md).
 - **The provider number is checked for its form, not looked up.** A well-formed number that belongs to no one, or to a different provider, passes.
 - **Size limits.** Files can be up to 14 MB and 50 pages, and a single read must finish within 60 seconds.
 - **Not built for heavy use.** The single database file doesn't handle many writes at once. There's no way to upgrade the database layout without starting over, and no rate limiting or password reset.
-- **Log-ins reset on restart if `JWT_SECRET` is empty.** Set it in `.env` to keep people logged in across restarts.
+- **Log-ins reset on restart if `JWT_SECRET` is empty.** Set it in `.env` to keep people logged in across restarts. With more than one server worker, each worker makes its own secret and tokens fail at random, so set it. A short `JWT_SECRET` is accepted without a warning.
+- **Uploads hold a worker while Gemini reads.** A read can take up to about two minutes with the retry, and a few slow reads at once can use up the server's worker threads.
+- **The upload size limit trusts `Content-Length`.** It relies on the server (uvicorn) not reading more than the header declares. Behind another server, set a body size limit there too.
+- **Log-in timing shows which emails are registered**, since a password is only checked for a known email. Sign-up's `409` shows this anyway.
+- **Clearing a field with `PATCH` removes its issue.** Setting a field to `null` drops that field's old issue, and no `missing` issue is added. The order is still `needs_review`, but `issues` doesn't say why.
+- **A `LAST, FIRST` value in `PATCH` replaces both name fields**, without checking the name already stored.
+- **Placeholder text passes as a name.** If Gemini returns `Unknown` instead of nothing, it is saved as a name. The instructions tell Gemini to return nothing.
+- **A suffix inside the first name is kept there.** `Smith, John Jr.` gives first name `John Jr.`.
+- **Validation messages for an email can quote part of it**, such as which character is not allowed. These messages never contain patient data.
 
 ## How I used AI to build this
 

@@ -332,3 +332,49 @@ def test_ocr_suspect_keeps_raw_value():
     assert [(i.field, i.code, i.raw_value) for i in issues] == [
         ("patient_dob", IssueCode.ocr_suspect, "O3/14/1961")
     ]
+
+
+# --- Review fixes: values that must not be guessed ---
+
+
+@pytest.mark.parametrize("raw", ["１２３４５６７８９３", "١٢٣٤٥٦٧٨٩٣"])  # full-width, Arabic-Indic
+def test_npi_non_ascii_digits_are_invalid(raw):
+    assert validate_npi(raw) == (None, IssueCode.invalid_format)
+
+
+def test_dob_compact_eight_digits_is_parsed():
+    assert validate_dob("19500402", today=TODAY) == (date(1950, 4, 2), None)
+
+
+@pytest.mark.parametrize("raw", ["1950112", "1950412", "195042"])  # 1950-11-02 or 1950-01-12?
+def test_dob_compact_with_missing_digit_is_invalid(raw):
+    assert validate_dob(raw, today=TODAY) == (None, IssueCode.invalid_format)
+
+
+@pytest.mark.parametrize("raw", ["Smith, Jr.", "Smith, JR", "King, III", "Ford, Sr", "Lee, IV"])
+def test_suffix_after_comma_is_not_a_first_name(raw):
+    values, issues = _names({"patient_last_name": raw})
+    assert values.get("patient_first_name") is None
+    assert values.get("patient_last_name") is None
+    assert issues == [("patient_last_name", IssueCode.invalid_format)]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Minh Anh Do", "Minh Anh Do"),  # Do is a surname
+        ("Mary Ann Co", "Mary Ann Co"),
+        ("Jane Lee Pa", "Jane Lee Pa"),
+        ("John Smith DO", "John Smith"),  # upper case after a mixed-case name: credential
+        ("John Smith D.O.", "John Smith"),  # dotted: credential
+        ("Minh Do, DO", "Minh Do"),  # after a comma: credential
+        ("JOHN SMITH MD", "JOHN SMITH"),  # MD is never a surname
+    ],
+)
+def test_surname_like_credentials(raw, expected):
+    assert validate_provider_name(raw) == (expected, None)
+
+
+@pytest.mark.parametrize("raw", ["MINH ANH DO", "MARY ANN CO", "JOHN SMITH PT"])
+def test_all_caps_surname_or_credential_is_ambiguous(raw):
+    assert validate_provider_name(raw) == (None, IssueCode.ambiguous)

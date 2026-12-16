@@ -1,0 +1,1085 @@
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Opus 5.5 · Claude Enterprise
+ ▝▝   ▝▝   ~/Desktop/genhealth-dme-intake
+
+
+❯ /clear                                                                        
+
+❯ use subagent for strict review of all changes since the first commit:         
+  cross-user access, guessed values saved, patient data in logs or errors,      
+  secrets in code, upload failures that save partial data or return 500, weak   
+  tests. Fix only real problems with tests; list the rest in README known       
+  limits. Run pytest and ruff. Don't commit.                                    
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Agent(Strict review of all changes)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+⏺ I've started the review subagent and am waiting for what it finds.
+
+✻ Sautéed for 13s · done 1:42 AM
+
+!  GEMINI_API_KEY= uv run pytest -q && uv run ruff check .                      
+  ⎿  ......................................................................
+     .. [ 34%]
+     ......................................................................
+     … +4 lines (ctrl+o to expand)
+
+⏺ Baseline looks good: all 207 tests pass and ruff is clean, before any changes.
+  The review subagent is still running. I'll check its findings against the
+  code once it's done.
+
+✻ Worked for 5s · done 1:43 AM
+
+❯ /export docs/agent-sessions/08-review.txt                                     
+  ⎿  Conversation exported to /Users/anurag/Desktop/genhealth-dme-intake/docs/ag
+     ent-sessions/08-review.txt
+
+!  git status --short                                                           
+  ⎿  (Bash completed with no output)
+
+  Ran 4 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ The tree is clean because the export is already committed. A new commit,
+  0b97b66 P6: review fixes, holds only docs/agent-sessions/08-review.txt (36
+  lines). I didn't make that commit. No code has changed yet: the review
+  subagent is still running, and I haven't applied any fixes.
+
+  That commit message says "review fixes" but the commit only contains the
+  session export. Once the fixes are done you could amend it or rename it. I
+  won't commit either way, as you asked.
+
+  When the subagent reports, I'll check each finding against the code. Real
+  problems get fixed with tests, and the rest go into the README known limits.
+  Then I'll run pytest and ruff.
+
+✻ Sautéed for 11s · done 1:45 AM
+
+› Message from general-purpose
+  ## Review of `git diff 0a86352 HEAD -- app tests`
+
+  I did not edit any files, did not read `.env` and made no network calls. The
+  full suite passes (207 tests). I confirmed every item marked CONFIRMED below
+  with offline snippets. The scripts are in
+  /private/tmp/claude-501/s/442064959299/scratchpad/.
+
+  ### Areas with no problems found
+  - **Ownership:** every order query is scoped by `owner_id`. `_get_owned` at
+  `app/routers/orders.py:28` puts ownership in the WHERE clause, so another
+  user's order is a 404. List and status filter are scoped at `orders.py:119`,
+  and upload sets `owner_id=user.id`.
+  - **JWT:**
+    - The algorithm is pinned (`algorithms=[...]`), so there is no alg
+  confusion.
+    - `sub` and `exp` are required.
+    - A token whose user no longer exists gets a 401.
+    - An empty secret becomes a random one; there is no hardcoded default.
+  - **Mass assignment:** `status`, `issues`, `owner_id` and `id` are ignored on
+  POST and PATCH. I checked PATCH by sending
+  `{"status":"complete","issues":[],"owner_id":99,"id":5}`: status stayed
+  `needs_review` and the id was unchanged.
+  - **Failed uploads save nothing:**
+    - Reader errors are mapped to 502/503/504 before any `session.add`.
+    - The PDF checks run before the model is called.
+    - A DB error rolls back.
+  - **Logs and error bodies:**
+    - App logs carry only the order id, status and issue codes, plus exception
+  class names and HTTP codes.
+    - The custom 422 handler drops pydantic's `input` and `ctx`.
+    - `FieldValidationError` returns fixed messages only.
+  - **No secrets in code.**
+
+  ### CONFIRMED real problems
+
+  **1. A database error writes patient data to the logs.** `app/db.py:9-15`.
+  Severity: real bug (violates the no-PHI-in-logs rule).
+  - **Cause:** SQLAlchemy puts the bound parameters in the exception text, e.g.
+  `[parameters: ('Jane Secret', ...)]`. I confirmed `"Jane Secret" in str(exc)`
+  is True for an IntegrityError on insert.
+  - **Scenario:** a commit fails in `upload_order`, `create_order` or
+  `update_order` (SQLite "database is locked" under concurrent writes, disk
+  full, constraint error). Nothing catches it, so uvicorn logs the traceback
+  with names, DOB and NPI.
+  - **Same leak in register:** two parallel `/auth/register` calls with the same
+  email both pass the check at `auth.py:21`. One hits the unique constraint,
+  returns a 500 and logs the email and password hash.
+  - **Fix:**
+    - `create_engine(..., hide_parameters=True)`.
+    - A catch-all `Exception` handler that logs only the exception class and
+  returns `{code:"internal_server_error", detail:...}`. Today a 500 returns
+  Starlette's plain-text body, which also breaks the "every error body is {code,
+  detail}" rule.
+    - Catch `IntegrityError` in register and return 409.
+
+  **2. The 14 MB limit is checked only after the whole upload is on disk, and
+  before auth.** `app/upload.py:38-42`. Severity: real bug (disk/DoS).
+  - **Cause:** FastAPI 0.168 runs `await request.form()`
+  (fastapi/routing.py:475) before it resolves dependencies, `get_current_user`
+  included. Starlette spools file parts to disk with no size cap
+  (`max_part_size` covers only non-file fields). So the chunked loop in
+  `read_pdf` only re-reads a file that is already fully on disk.
+  - **Scenario:** an anonymous client posts a 20 GB multipart body to
+  `/orders/upload`. The server writes all of it to temp disk, then returns 401.
+  - **Fix:** check `Content-Length` and enforce a byte cap while the request
+  streams in, in an ASGI middleware for this route (or set a body limit at the
+  proxy, e.g. `client_max_body_size`). Also have the auth check run before the
+  body is read.
+
+  **3. A suffix after a comma is saved as the first name.**
+  `app/validators.py:233-245`, `248-279`. Severity: real bug (a guessed value
+  saved).
+  - **Confirmed:** `validate_fields({"patient_first_name": None,
+  "patient_last_name": "Smith, Jr."})` returns `first="Jr."`, `last="Smith"`,
+  with no issues. `"King, III"` gives `first="III"`.
+  - **Scenario:** an upload where the model returns only the last name `"Smith,
+  Jr."`. The order is saved as **complete** with patient first name "Jr.".
+  - **Fix:** if the part after the comma is a generational suffix (Jr, Sr, II,
+  III, IV), don't split. Make the field `ambiguous` or `invalid_format`, or keep
+  the suffix with the last name and leave the first name missing.
+
+  **4. A real surname that matches a credential is silently removed from the
+  provider name.** `app/validators.py:166-195`. Severity: real bug (value
+  altered, then saved as valid).
+  - **Confirmed:** `validate_provider_name("Minh Anh Do")` returns `"Minh Anh"`,
+  and `"Mary Ann Co"` returns `"Mary Ann"`.
+  - **Cause:** DO, CO, PA, PT, OD, DC and MS are both credentials and real
+  surnames. Do is a common Vietnamese surname. Without a comma, any trailing
+  credential token is dropped once 3 or more tokens remain.
+  - **Fix:** without a comma, strip only tokens written in a clear credential
+  form: dotted (`D.O.`), upper-case after an already-full name, or
+  `MD`/`DPM`/`NP`/`PA-C`-type tokens that can't be surnames. Otherwise keep the
+  name and raise an issue rather than drop it.
+
+  **5. Compact `YYYYMMDD` dates with a missing digit are parsed by guessing.**
+  `app/validators.py:87-91` (`"%Y%m%d"`). Severity: real bug (a guessed value
+  saved).
+  - **Confirmed:** `validate_dob("1950112")` returns 1950-11-02, but 1950-01-12
+  is equally possible. `"1950412"` returns 1950-04-12.
+  - **Cause:** `strptime` accepts 1-digit `%m`/`%d` with no separator.
+  - **Fix:** accept the compact form only when `re.fullmatch(r"\d{8}", text)`.
+
+  **6. NPIs written in non-ASCII digits are accepted and stored as-is.**
+  `app/validators.py:76-81`. Severity: real bug (minor impact).
+  - **Confirmed:** full-width `"１２３４５６７８９３"` and Arabic-Indic
+  `"١٢٣٤٥٦٧٨٩٣"` both pass, are stored unchanged and give `complete`.
+  - **Cause:** `\d` and `int()` both accept Unicode digits.
+  - **Impact:** downstream NPI lookups and equality checks fail.
+  - **Fix:** `re.fullmatch(r"[0-9]{10}", npi)` (or `re.ASCII`). The same applies
+  to `\s` in the separator strip.
+
+  ### Weak tests and missing coverage
+
+  **7. `test_client_cannot_set_status_or_issues` (`tests/test_orders.py:29-33`)
+  proves very little.** The payload has no order fields, so `needs_review` comes
+  out whatever happens to `status`. It never checks that `owner_id: 99` was
+  ignored (for example, that Alice can still GET the order). PATCH mass
+  assignment is not tested at all.
+  - **Fix:** POST the full field set (FULL) plus `"status":"needs_review"` and
+  `"issues":[...]`, and expect `complete` with `[]`. PATCH a needs_review order
+  with `{"status":"complete","owner_id":<bob>}`, and assert it stays
+  needs_review and Alice still owns it.
+
+  **8. There are no auth tests for an expired token, a missing `exp`, `alg:
+  none`, or a valid token whose user doesn't exist.** The only forged-token test
+  is in `tests/test_auth.py:39`. The code handles these cases, but a regression
+  such as dropping `options={"require": ...}` or widening `algorithms` would
+  not be caught.
+
+  **9. Nothing tests that a failed upload logs no PHI or that DB errors are
+  handled.** `test_upload_logs_no_patient_data` (`tests/test_upload.py:407`)
+  covers only the happy path. No test simulates a commit failure (it would
+  expose #1), and no test checks the format of the 500 body.
+
+  **10. `test_over_14mb_is_413` (`tests/test_upload.py:329`) passes even though
+  the limit does not stop the body being read (#2).** It only checks the status
+  code, so it can't catch the real failure.
+
+  **11. The validator tests have no cases for #3–#6.** Missing: suffix after a
+  comma, credential-like surnames, 7-digit compact dates, non-ASCII digits.
+
+  ### Minor issues and limitations (not defects as written)
+  - **Login timing:** `app/routers/auth.py:37` skips the password hash when the
+  email is unknown, so response time reveals which emails exist.
+  `/auth/register`'s 409 reveals that anyway.
+  - **Email detail in 422s:** the 422 `msg` can echo bits of the email input,
+  e.g. "invalid characters: SPACE" (`app/errors.py:39`). This is not patient
+  data.
+  - **Clearing a field via PATCH:** setting it to null (`orders.py:143-147`)
+  removes that field's issue without adding a `missing` one. Status is still
+  correctly `needs_review`, but `issues` no longer says why.
+  - **PATCH name split:** patching `patient_last_name: "Patel, Ravi"` overwrites
+  the stored first name with "Ravi" with no conflict check against the stored
+  value. A test asserts this, so it is intended, but a reviewer's earlier edit
+  can be overwritten.
+  - **Placeholder names:** a model reply like `"Unknown"` or `"None"` passes as
+  a valid name (`validate_patient_name`). The prompt asks for null, but nothing
+  on the server side guards against this.
+  - **Month-first dates:** `03/04/1950` is read as March 4. This is a documented
+  decision in README:147, not a bug.
+  - **Blocking upload:** the endpoint is sync and can hold a threadpool worker
+  for up to about 121 s (2 × 60 s plus the retry delay). A few slow Gemini calls
+  can use up the pool.
+  - **Random JWT secret:** with several uvicorn workers, each worker gets its
+  own secret, so tokens fail at random.
+  - **Short `JWT_SECRET`:** a short value is accepted with no length check.
+
+  ### Priority
+  #1 (PHI in logs through SQLAlchemy errors) and #2 (unbounded upload before
+  auth) matter most. #3–#6 are cases where a wrong or altered value is saved as
+  valid, against the "never guess" rule.
+
+⏺ The subagent reported 6 problems it says it confirmed, plus test gaps. Before
+  fixing anything, I'll check each one against the code.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Agent "Strict review of all changes" finished · 2m 49s
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All six reported problems reproduce. Next I'll read the remaining code the
+  fixes touch, then write failing tests before changing anything.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ I'll write the failing tests first, adding them to the existing test files by
+  topic.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Now the tests. First the validators:
+
+⏺ Bash(cat >> tests/test_validators.py <<'EOF'…)
+  ⎿  220:def _names(raw: dict) -> tuple[dict, list]:
+     221-    values, issues = validate_fields(raw, today=TODAY)
+     222-    return {k: values.get(k) for k in NAMES}, [(i.field, i.code) f
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated tests/test_validators.py +46
+      332      assert [(i.field, i.code, i.raw_value) for i in issues] ==
+            [
+      333          ("patient_dob", IssueCode.ocr_suspect, "O3/14/1961")
+      334      ]
+      335 +                                                              
+      336 +                                                              
+      337 +# --- Review fixes: values that must not be guessed ---       
+      338 +                                                              
+      339 +                                                              
+      340 +@pytest.mark.parametrize("raw", ["１２３４５６７８９３", "١٢٣٤
+          +٥٦٧٨٩٣"])  # full-width, Arabic-Indic                         
+      341 +def test_npi_non_ascii_digits_are_invalid(raw):               
+      342 +    assert validate_npi(raw) == (None, IssueCode.invalid_forma
+          +t)                                                            
+      343 +                                                              
+      344 +                                                              
+      345 +def test_dob_compact_eight_digits_is_parsed():                
+      346 +    assert validate_dob("19500402", today=TODAY) == (date(1950
+          +, 4, 2), None)                                                
+      347 +                                                              
+      348 +                                                              
+      349 +@pytest.mark.parametrize("raw", ["1950112", "1950412", "195042
+          +"])  # 1950-11-02 or 1950-01-12?                              
+      350 +def test_dob_compact_with_missing_digit_is_invalid(raw):      
+      351 +    assert validate_dob(raw, today=TODAY) == (None, IssueCode.
+          +invalid_format)                                               
+      352 +                                                              
+      353 +                                                              
+      354 +@pytest.mark.parametrize("raw", ["Smith, Jr.", "Smith, JR", "K
+          +ing, III", "Ford, Sr", "Lee, IV"])                            
+      355 +def test_suffix_after_comma_is_not_a_first_name(raw):         
+      356 +    values, issues = _names({"patient_last_name": raw})       
+      357 +    assert values.get("patient_first_name") is None           
+      358 +    assert values.get("patient_last_name") is None            
+      359 +    assert issues == [("patient_last_name", IssueCode.invalid_
+          +format)]                                                      
+      360 +                                                              
+      361 +                                                              
+      362 +@pytest.mark.parametrize(                                     
+      363 +    ("raw", "expected"),                                      
+      364 +    [                                                         
+      365 +        ("Minh Anh Do", "Minh Anh Do"),  # Do is a surname    
+      366 +        ("Mary Ann Co", "Mary Ann Co"),                       
+      367 +        ("Jane Lee Pa", "Jane Lee Pa"),                       
+      368 +        ("John Smith DO", "John Smith"),  # upper case after a
+          + mixed-case name: credential                                  
+      369 +        ("John Smith D.O.", "John Smith"),  # dotted: credenti
+          +al                                                            
+      370 +        ("Minh Do, DO", "Minh Do"),  # after a comma: credenti
+          +al                                                            
+      371 +        ("JOHN SMITH MD", "JOHN SMITH"),  # MD is never a surn
+          +ame                                                           
+     … +9 lines (ctrl+o to expand)
+
+⏺ Now the auth, mass-assignment, DB-error and upload-size tests:
+
+⏺ Bash(cat >> tests/test_auth.py <<'EOF'…)
+  ⎿  30:    bob_id = _user_id(client, "bob@example.com")
+     47:    bob_id = _user_id(client, "bob@example.com")
+  ⎿  Updated tests/test_auth.py +61
+       42      forged = jwt.encode({"sub": "1", "exp": 9999999999}, "othe
+           r-secret-xxxxxxxxxxxxxxxxxxxxxx")
+       43      r = client.get("/orders", headers={"Authorization": f"Bear
+           er {forged}"})
+       44      assert r.status_code == 401
+       45 +                                                              
+       46 +                                                              
+       47 +# --- Token edge cases (review fixes) ---                     
+       48 +                                                              
+       49 +SECRET = "test-secret-not-for-production-0123456789"  # the `s
+          +ettings` fixture's secret                                     
+       50 +                                                              
+       51 +                                                              
+       52 +def _get_orders(client, token: str):                          
+       53 +    return client.get("/orders", headers={"Authorization": f"B
+          +earer {token}"})                                              
+       54 +                                                              
+       55 +                                                              
+       56 +def _user_id(client, email: str) -> int:                      
+       57 +    from sqlmodel import Session, select                      
+       58 +                                                              
+       59 +    from app.models import User                               
+       60 +                                                              
+       61 +    with Session(client.app.state.engine) as s:               
+       62 +        return s.exec(select(User).where(User.email == email))
+          +.one().id                                                     
+       63 +                                                              
+       64 +                                                              
+       65 +def test_expired_token_is_401(client):                        
+       66 +    import jwt                                                
+       67 +                                                              
+       68 +    register_and_login(client, "exp@example.com")             
+       69 +    uid = _user_id(client, "exp@example.com")                 
+       70 +    token = jwt.encode({"sub": str(uid), "exp": 1}, SECRET, al
+          +gorithm="HS256")                                              
+       71 +    assert _get_orders(client, token).status_code == 401      
+       72 +                                                              
+       73 +                                                              
+       74 +def test_token_without_exp_is_401(client):                    
+       75 +    import jwt                                                
+       76 +                                                              
+       77 +    register_and_login(client, "noexp@example.com")           
+       78 +    uid = _user_id(client, "noexp@example.com")               
+       79 +    token = jwt.encode({"sub": str(uid)}, SECRET, algorithm="H
+          +S256")                                                        
+       80 +    assert _get_orders(client, token).status_code == 401      
+       81 +                                                              
+     … +24 lines (ctrl+o to expand)
+  ⎿  Updated tests/test_orders.py +38 -3
+      26      assert r.json()["status"] == "needs_review"
+      27 
+      28 
+      29 -def test_client_cannot_set_status_or_issues(client, alice):    
+      30 -    payload = {"status": "complete", "issues": [{"field": "x", 
+         -"code": "y"}], "owner_id": 99}                                 
+      29 +def test_client_cannot_set_status_issues_or_owner_on_create(cli
+         +ent, alice, bob):                                              
+      30 +    bob_id = _user_id(client, "bob@example.com")               
+      31 +    payload = {                                                
+      32 +        **FULL,                                                
+      33 +        "status": "needs_review",                              
+      34 +        "issues": [{"field": "x", "code": "y"}],               
+      35 +        "owner_id": bob_id,                                    
+      36 +        "id": 999,                                             
+      37 +    }                                                          
+      38      body = client.post("/orders", json=payload, headers=alice).
+          json()
+      32 -    assert body["status"] == "needs_review"                    
+      39 +    assert body["status"] == "complete"                        
+      40      assert body["issues"] == []
+      41 +    assert body["id"] != 999                                   
+      42 +    assert client.get(f"/orders/{body['id']}", headers=alice).s
+         +tatus_code == 200                                              
+      43 +    assert client.get(f"/orders/{body['id']}", headers=bob).sta
+         +tus_code == 404                                                
+      44 
+      45 
+      46 +def test_client_cannot_set_status_issues_or_owner_on_patch(clie
+         +nt, alice, bob):                                               
+      47 +    bob_id = _user_id(client, "bob@example.com")               
+      48 +    oid = client.post("/orders", json={"patient_first_name": "J
+         +ane"}, headers=alice).json()["id"]                             
+      49 +    r = client.patch(                                          
+      50 +        f"/orders/{oid}",                                      
+      51 +        json={"status": "complete", "issues": [], "owner_id": b
+         +ob_id, "id": oid + 100},                                       
+      52 +        headers=alice,                                         
+      53 +    )                                                          
+      54 +    assert r.status_code == 200                                
+      55 +    body = r.json()                                            
+      56 +    assert body["id"] == oid                                   
+      57 +    assert body["status"] == "needs_review"                    
+      58 +    assert client.get(f"/orders/{oid}", headers=alice).status_c
+         +ode == 200                                                     
+      59 +    assert client.get(f"/orders/{oid}", headers=bob).status_cod
+         +e == 404                                                       
+      60 +                                                               
+      61 +                                                               
+      62 +def _user_id(client, email: str) -> int:                       
+     … +11 lines (ctrl+o to expand)
+
+  Searched for 1 pattern (ctrl+o to expand)
+⏺ Bash(cat > tests/test_errors.py <<'EOF'
+      """Server errors: a database failure must not leak patient data into logs
+      or the response."""…)
+  ⎿  E
+     E         At index 0 diff: 'MARY ANN' != None
+     E         Use -v to get more diff
+     … +37 lines (ctrl+o to expand)
+  ⎿  Created tests/test_errors.py +68
+       1 +"""Server errors: a database failure must not leak patient data
+         + into logs or the response."""                                 
+       2 +                                                               
+       3 +import logging                                                 
+       4 +                                                               
+       5 +import pytest                                                  
+       6 +from fastapi.testclient import TestClient                      
+       7 +from sqlalchemy import text                                    
+       8 +                                                               
+       9 +from app.factory import create_app                             
+      10 +from tests.conftest import register_and_login                  
+      11 +from tests.test_upload import GOOD, FakeReader, make_pdf       
+      12 +                                                               
+      13 +PHI_ORDER = {                                                  
+      14 +    "patient_first_name": "Zelda",                             
+      15 +    "patient_last_name": "Quixote",                            
+      16 +    "patient_dob": "1950-04-02",                               
+      17 +    "provider_name": "Hermione Granger",                       
+      18 +    "provider_npi": "1234567893",                              
+      19 +}                                                              
+      20 +PHI = ("Zelda", "Quixote", "1950-04-02", "Hermione", "123456789
+         +3")                                                            
+      21 +                                                               
+      22 +                                                               
+      23 +def _break_orders_table(client: TestClient) -> None:           
+      24 +    with client.app.state.engine.begin() as conn:              
+      25 +        conn.execute(text('DROP TABLE "order"'))               
+      26 +                                                               
+      27 +                                                               
+      28 +def test_db_error_message_hides_patient_data(settings):        
+      29 +    with TestClient(create_app(settings)) as c:  # server excep
+         +tions are raised here                                          
+      30 +        headers = register_and_login(c, "eve@example.com")     
+      31 +        _break_orders_table(c)                                 
+      32 +        with pytest.raises(Exception) as exc_info:             
+      33 +            c.post("/orders", json=PHI_ORDER, headers=headers) 
+      34 +    message = str(exc_info.value)                              
+      35 +    assert "order" in message.lower()  # it is the real databas
+         +e error                                                        
+      36 +    for value in PHI:                                          
+      37 +        assert value not in message                            
+      38 +                                                               
+      39 +                                                               
+      40 +def test_db_error_is_500_with_code_and_no_patient_data(settings
+         +, caplog):                                                     
+     … +28 lines (ctrl+o to expand)
+  ⎿  Updated tests/test_upload.py +38
+      415      assert "invalid_npi_checksum" in text
+      416      for phi in ("Jane", "Doe", "1950", "04/02", "Smith", "1234
+           567890", "NPI:"):
+      417          assert phi not in text
+      418 +                                                              
+      419 +                                                              
+      420 +# --- body size is checked before the body is read (review fix
+          +) ---                                                         
+      421 +                                                              
+      422 +                                                              
+      423 +def test_oversized_body_is_413_before_auth(up, reader):       
+      424 +    data = b"%PDF-1.7\n" + b"0" * (MAX_UPLOAD_BYTES + 128 * 10
+          +24)                                                           
+      425 +    r = upload(up, {}, data)  # no token: the size check comes
+          + first, nothing is spooled                                    
+      426 +    assert r.status_code == 413                               
+      427 +    assert r.json()["code"] == "content_too_large"            
+      428 +    assert reader.calls == []                                 
+      429 +                                                              
+      430 +                                                              
+      431 +def test_upload_without_content_length_is_411(up, carol, reade
+          +r):                                                           
+      432 +    def body() -> Iterator[bytes]:                            
+      433 +        yield b"--x\r\nContent-Disposition: form-data; name=\"
+          +file\"; filename=\"o.pdf\"\r\n\r\n"                           
+      434 +        yield make_pdf()                                      
+      435 +        yield b"\r\n--x--\r\n"                                
+      436 +                                                              
+      437 +    r = up.post(                                              
+      438 +        "/orders/upload",                                     
+      439 +        content=body(),                                       
+      440 +        headers={**carol, "Content-Type": "multipart/form-data
+          +; boundary=x"},                                               
+      441 +    )                                                         
+      442 +    assert r.status_code == 411                               
+      443 +    assert r.json()["code"] == "length_required"              
+      444 +    assert reader.calls == []                                 
+      445 +    assert order_count(up, carol) == 0                        
+      446 +                                                              
+      447 +                                                              
+      448 +def test_bad_content_length_is_400(up, carol, reader):        
+      449 +    r = up.post(                                              
+      450 +        "/orders/upload",                                     
+      451 +        content=b"x",                                         
+      452 +        headers={**carol, "Content-Type": "multipart/form-data
+          +; boundary=x", "Content-Length": "-5"},                       
+      453 +    )                                                         
+      454 +    assert r.status_code == 400                               
+     … +1 line (ctrl+o to expand)
+
+⏺ The new tests fail for the reasons the review gave. The auth and
+  mass-assignment tests already pass: they guard behavior that was correct but
+  untested. Now the fixes, starting with the validators:
+
+⏺ Bash(python3 - <<'EOF'
+      p='app/validators.py'…)
+  ⎿  ......................................................................
+     .. [ 48%]
+     ......................................................................
+     … +3 lines (ctrl+o to expand)
+  ⎿  Updated app/validators.py +47 -6
+      74      if _blank(raw):
+      75          return Result(None, IssueCode.missing)
+      76      npi = re.sub(r"[\s-]", "", str(raw))  # separators only, no
+           other repair
+      77 -    if not re.fullmatch(r"\d{10}", npi):                       
+      77 +    if not re.fullmatch(r"[0-9]{10}", npi):  # ASCII only: \d a
+         +lso matches other scripts' digits                              
+      78          return Result(None, IssueCode.invalid_format)
+      79      if _npi_check_digit(npi[:9]) != int(npi[9]):
+      80          return Result(None, IssueCode.invalid_npi_checksum)
+     ...
+      126 
+      127  def _parse_date(text: str) -> date | None:
+      128      for fmt in DOB_FORMATS:
+      129 +        if fmt == "%Y%m%d" and not re.fullmatch(r"[0-9]{8}", t
+          +ext):                                                         
+      130 +            continue  # strptime reads "1950112" as Nov 2 or J
+          +an 12 by guessing                                             
+      131          try:
+      132              return datetime.strptime(text, fmt).date()
+      133          except ValueError:
+     ...
+      175  )  # fmt: skip
+      176 
+      177 
+      178 +# Credentials that are also real surnames (Do, Co, Pa ...).   
+      179 +SURNAME_LIKE_CREDENTIALS = frozenset({"DO", "CO", "PA", "PT", 
+          +"OD", "DC", "MS", "OT"})                                      
+      180 +                                                              
+      181 +                                                              
+      182  def _is_credential(token: str) -> bool:
+      183      return re.sub(r"[.\-]", "", token).upper() in CREDENTIALS
+      184 
+      185 
+      186 +def _reads_as_credential(token: str, caps_mean_credential: boo
+          +l) -> bool | None:                                            
+      187 +    """True for a credential, False for a name, None when it c
+          +an't be told apart.                                           
+      188 +                                                              
+      189 +    A surname-like credential ("DO") counts only when dotted (
+          +"D.O.") or written in                                         
+      190 +    capitals where capitals stand out (after a comma, or after
+          + a mixed-case name).                                          
+      191 +    "Do" in title case is a surname.                          
+      192 +    """                                                       
+      193 +    if not _is_credential(token):                             
+      194 +        return False                                          
+      195 +    if re.sub(r"[.\-]", "", token).upper() not in SURNAME_LIKE
+          +_CREDENTIALS or "." in token:                                 
+      196 +        return True                                           
+      197 +    if token.isupper():                                       
+      198 +        return True if caps_mean_credential else None         
+     … +70 lines (ctrl+o to expand)
+
+⏺ The validator tests pass. Next the database error handling, the register race,
+  and the upload size check:
+
+⏺ Bash(python3 - <<'EOF'
+      def edit(p, pairs):…)
+  ⎿  30:    email: str = Field(unique=True, index=True)
+     90:    email: EmailStr
+     96:    email: str
+     … +3 lines (ctrl+o to expand)
+  ⎿  Updated app/validators.py +1 -1
+      271 
+      272  def split_last_first(raw: str) -> tuple[str, str] | None:
+      273      """Split "DOE, JANE M" into ("JANE", "DOE"). Returns None 
+           unless there is exactly one
+      274 -    comma with text on both sides, and none when the text afte
+          -r it is only a suffix (Jr, III). A trailing middle initial is 
+          -dropped from the first                                        
+      274 +    comma with text on both sides and the text after it is mor
+          +e than a suffix (Jr, III). A trailing middle initial is droppe
+          +d from the first                                              
+      275      name, but a lone initial is kept as the first name. Case i
+           s kept as written.
+      276      """
+      277      parts = [" ".join(p.split()) for p in raw.split(",")]
+  ⎿  Updated app/db.py +4 -2
+       7 
+       8 
+       9  def make_engine(database_url: str) -> Engine:
+      10 +    # hide_parameters: database errors otherwise quote the boun
+         +d values (patient data)                                        
+      11 +    # in their message, which ends up in tracebacks and logs.  
+      12      if not database_url.startswith("sqlite"):
+      11 -        return create_engine(database_url)                     
+      12 -    kwargs: dict = {"connect_args": {"check_same_thread": False
+         -}}                                                             
+      13 +        return create_engine(database_url, hide_parameters=True
+         +)                                                              
+      14 +    kwargs: dict = {"connect_args": {"check_same_thread": False
+         +}, "hide_parameters": True}                                    
+      15      if database_url in ("sqlite://", "sqlite:///:memory:"):
+      16          kwargs["poolclass"] = StaticPool  # one shared in-memor
+          y DB
+      17      return create_engine(database_url, **kwargs)
+  ⎿  Updated app/errors.py +12
+      1 +import logging                                                  
+      2  from http import HTTPStatus
+      3 
+      4  from fastapi import FastAPI, Request
+     ...
+       9  from app.validators import ISSUE_MESSAGES, Issue
+      10 
+      11 
+      12 +logger = logging.getLogger(__name__)                           
+      13 +                                                               
+      14 +                                                               
+      15  class FieldValidationError(Exception):
+      16      """Order fields failed `app.validators`. Rendered as a 422 
+          listing every issue."""
+      17 
+     ...
+      43          errors = [{"loc": list(e["loc"]), "msg": e["msg"]} for
+          e in exc.errors()]
+      44          return JSONResponse({"code": "validation_error", "detai
+          l": errors}, status_code=422)
+      45 
+      46 +    @app.exception_handler(Exception)                          
+      47 +    async def server_error(_: Request, exc: Exception) -> JSONR
+         +esponse:                                                       
+      48 +        # The exception class only: messages can carry request 
+         +values.                                                        
+      49 +        logger.error("Unhandled %s", type(exc).__name__)       
+      50 +        return JSONResponse(                                   
+      51 +            {"code": "internal_server_error", "detail": "Intern
+         +al server error"}, status_code=500                             
+      52 +        )                                                      
+      53 +                                                               
+      54      @app.exception_handler(FieldValidationError)
+      55      async def field_validation_error(_: Request, exc: FieldVali
+          dationError) -> JSONResponse:
+      56          errors = [
+  ⎿  Updated app/routers/auth.py +8 -5
+      1  from fastapi import APIRouter, Depends, HTTPException, status
+      2  from fastapi.security import OAuth2PasswordRequestForm
+      3 +from sqlalchemy.exc import IntegrityError                       
+      4  from sqlmodel import Session, select
+      5 
+      6  from app.config import Settings
+     ...
+      18 
+      19  @router.post("/register", response_model=UserRead, status_code=
+          status.HTTP_201_CREATED)
+      20  def register(body: UserCreate, session: Session = Depends(get_s
+          ession)) -> User:
+      20 -    email = body.email.lower()                                 
+      21 -    if session.exec(select(User).where(User.email == email)).fi
+         -rst():                                                         
+      22 -        raise HTTPException(status.HTTP_409_CONFLICT, "Email al
+         -ready registered")                                             
+      23 -    user = User(email=email, password_hash=hash_password(body.p
+         -assword))                                                      
+      21 +    # The unique index on email decides, so two concurrent sign
+         +-ups can't both pass.                                          
+      22 +    user = User(email=body.email.lower(), password_hash=hash_pa
+         +ssword(body.password))                                         
+      23      session.add(user)
+      25 -    session.commit()                                           
+      24 +    try:                                                       
+      25 +        session.commit()                                       
+      26 +    except IntegrityError:                                     
+      27 +        session.rollback()                                     
+      28 +        raise HTTPException(status.HTTP_409_CONFLICT, "Email al
+         +ready registered") from None                                   
+      29      session.refresh(user)
+      30      return user
+      31 
+
+⏺ Now the size check that runs before the body is read, as an ASGI middleware:
+
+⏺ Bash(python3 - <<'EOF'
+      def edit(p, pairs):…)
+  ⎿  ......................................................................
+     .. [ 30%]
+     ......................................................................
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated app/upload.py +39
+       4  from typing import Any
+       5 
+       6  from fastapi import HTTPException, Request, UploadFile, status
+       7 +from fastapi.responses import JSONResponse                     
+       8 +from starlette.types import ASGIApp, Receive, Scope, Send      
+       9  from pypdf import PdfReader as PypdfReader
+      10  from pypdf.errors import PyPdfError
+      11 
+     ...
+      17  MAX_PAGES = 50
+      18  MAX_TEXT_CHARS = 500  # cap on raw_value and evidence kept in i
+          ssues
+      19  CHUNK = 1024 * 1024
+      20 +UPLOAD_PATH = "/orders/upload"                                 
+      21 +MULTIPART_OVERHEAD = 64 * 1024  # boundaries and part headers a
+         +round the file                                                 
+      22 
+      23 
+      24 +class UploadSizeLimit:                                         
+      25 +    """Reject an oversized upload from its Content-Length, befo
+         +re the body is read.                                           
+      26 +                                                               
+      27 +    FastAPI parses (and spools to disk) the whole multipart bod
+         +y before it runs any                                           
+      28 +    dependency, auth included, so the 14 MB check in `read_pdf`
+         + alone comes too late.                                         
+      29 +    A body without Content-Length (chunked) is refused with 411
+         +. The server (uvicorn)                                         
+      30 +    does not accept more body bytes than Content-Length declare
+         +s.                                                             
+      31 +    """                                                        
+      32 +                                                               
+      33 +    def __init__(self, app: ASGIApp) -> None:                  
+      34 +        self.app = app                                         
+      35 +                                                               
+      36 +    async def __call__(self, scope: Scope, receive: Receive, se
+         +nd: Send) -> None:                                             
+      37 +        if scope["type"] == "http" and scope["method"] == "POST
+         +" and scope["path"] == UPLOAD_PATH:                            
+      38 +            error = self._check(dict(scope["headers"]).get(b"co
+         +ntent-length"))                                                
+      39 +            if error is not None:                              
+      40 +                await error(scope, receive, send)              
+      41 +                return                                         
+      42 +        await self.app(scope, receive, send)                   
+      43 +                                                               
+      44 +    @staticmethod                                              
+      45 +    def _check(raw: bytes | None) -> JSONResponse | None:      
+      46 +        if raw is None:                                        
+      47 +            return _error(411, "length_required", "Content-Leng
+         +th is required")                                               
+      48 +        if not raw.isdigit():                                  
+     … +13 lines (ctrl+o to expand)
+  ⎿  Updated app/factory.py +2
+       9  from app.errors import install_error_handlers
+      10  from app.extraction import PdfReader
+      11  from app.routers import auth, orders
+      12 +from app.upload import UploadSizeLimit                         
+      13 
+      14 
+      15  def create_app(settings: Settings, reader: PdfReader | None = N
+          one) -> FastAPI:
+     ...
+      27      app.state.engine = engine
+      28      app.state.reader = reader
+      29      install_error_handlers(app)
+      30 +    app.add_middleware(UploadSizeLimit)                        
+      31      app.include_router(auth.router)
+      32      app.include_router(orders.router)
+      33 
+
+⏺ All tests pass. Now ruff, then the README.
+
+⏺ Bash(uv run ruff format && uv run ruff check; uv run pytest -q 2>&1 | tail -1;
+      grep -n "test\b\|tests\|413\|411\|500\|ambiguous\|Jr\|credential\|compact
+      \|YYYYMMDD\|1…)
+  ⎿  1 file reformatted, 29 files left unchanged
+     I001 [*] Import block is un-sorted or un-formatted
+      --> app/errors.py:1:1
+     … +89 lines (ctrl+o to expand)
+  ⎿  Updated tests/test_upload.py +6 -2
+      430 
+      431  def test_upload_without_content_length_is_411(up, carol, reade
+           r):
+      432      def body() -> Iterator[bytes]:
+      433 -        yield b"--x\r\nContent-Disposition: form-data; name=\"
+          -file\"; filename=\"o.pdf\"\r\n\r\n"                           
+      433 +        yield b'--x\r\nContent-Disposition: form-data; name="f
+          +ile"; filename="o.pdf"\r\n\r\n'                               
+      434          yield make_pdf()
+      435          yield b"\r\n--x--\r\n"
+      436 
+     ...
+      449      r = up.post(
+      450          "/orders/upload",
+      451          content=b"x",
+      452 -        headers={**carol, "Content-Type": "multipart/form-data
+          -; boundary=x", "Content-Length": "-5"},                       
+      452 +        headers={                                             
+      453 +            **carol,                                          
+      454 +            "Content-Type": "multipart/form-data; boundary=x",
+      455 +            "Content-Length": "-5",                           
+      456 +        },                                                    
+      457      )
+      458      assert r.status_code == 400
+      459      assert reader.calls == []
+
+⏺ Bash(uv run ruff check --fix -q; sed -n 270,278p app/validators.py; sed -n
+      136,215p README.md)
+  ⎿  E501 Line too long (140 > 100)
+        --> app/validators.py:274:101
+         |
+     … +105 lines (ctrl+o to expand)
+  ⎿  Updated app/errors.py -1
+       8 
+       9  from app.validators import ISSUE_MESSAGES, Issue
+      10 
+      11 -                                                               
+      11  logger = logging.getLogger(__name__)
+      12 
+      13 
+  ⎿  Updated app/upload.py +1 -1
+       5 
+       6  from fastapi import HTTPException, Request, UploadFile, status
+       7  from fastapi.responses import JSONResponse
+       8 -from starlette.types import ASGIApp, Receive, Scope, Send      
+       8  from pypdf import PdfReader as PypdfReader
+       9  from pypdf.errors import PyPdfError
+      10 +from starlette.types import ASGIApp, Receive, Scope, Send      
+      11 
+      12  from app.extraction import Extraction, GeminiReader, PdfReader
+      13  from app.models import ORDER_FIELDS
+
+⏺ Bash(uv run pytest -q 2>&1 | grep -o "[0-9]* passed" ; python3 - <<'EOF'
+      def edit(p, pairs):…)
+  ⎿  All checks passed!
+     30 files already formatted
+  ⎿  Updated app/validators.py +3 -2
+      271 
+      272  def split_last_first(raw: str) -> tuple[str, str] | None:
+      273      """Split "DOE, JANE M" into ("JANE", "DOE"). Returns None 
+           unless there is exactly one
+      274 -    comma with text on both sides and the text after it is mor
+          -e than a suffix (Jr, III). A trailing middle initial is droppe
+          -d from the first                                              
+      275 -    name, but a lone initial is kept as the first name. Case i
+          -s kept as written.                                            
+      274 +    comma with text on both sides, and the text after it is mo
+          +re than a suffix (Jr, III).                                   
+      275 +    A trailing middle initial is dropped from the first name, 
+          +but a lone initial is kept                                    
+      276 +    as the first name. Case is kept as written.               
+      277      """
+      278      parts = [" ".join(p.split()) for p in raw.split(",")]
+      279      if len(parts) != 2 or not all(parts):
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the README changes: the new behavior, the error table, the test count, and
+  the known limits.
+
+⏺ Bash(python3 - <<'EOF'
+      def edit(p, pairs):…)
+  ⎿   README.md                | 34 ++++++++++++++++++---------
+      app/db.py                |  6 +++--
+      app/errors.py            | 11 +++++++++
+     … +11 lines (ctrl+o to expand)
+  ⎿  Updated README.md +23 -11
+      142 
+      143  1. **Gemini reads.** For each field, Gemini returns the text e
+           xactly as written, the line it came from and the page number.
+           The instructions tell it to pick the ordering provider, never
+           the referring one, to copy text without fixing it, and to retu
+           rn nothing when a value is missing, unclear or conflicting.
+      144  2. **Python checks.** The checks always give the same answer f
+           or the same input:
+      145 -   - **Names** may contain letters, spaces, apostrophes, hyphe
+          -ns and periods, so `O'Brien`, `Smith-Jones` and `José` all pas
+          -s. Digits and other symbols fail. Credentials such as MD, DPM,
+          - NP and PA-C are removed from the provider's name.            
+      146 -   - **A patient name written as `LAST, FIRST`**, such as `DOE
+          -, JANE M`, in either name field fills both: last name `DOE`, f
+          -irst name `JANE`. A trailing middle initial is dropped, and th
+          -e case is kept as written. If the other name field disagrees (
+          -ignoring case), that field is left empty with an `ambiguous` i
+          -ssue instead of picking one. A name with more than one comma, 
+          -or nothing on one side of it, fails as `invalid_format`.      
+      147 -   - **Date of birth** must be a real date written month first
+          -, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-f
+          -irst dates like `25/12/1950` and two-digit years like `04/02/5
+          -0` are rejected rather than guessed. Dates in the future or mo
+          -re than 120 years ago are rejected too. Stray spaces around th
+          -e separators, as in `03 / 14 / 1961`, are removed. A date with
+          - letters where digits belong, such as `O3/14/1961` (letter O) 
+          -or `03/l4/1961` (letter l), is flagged as `ocr_suspect`: the l
+          -etters are never swapped for digits.                          
+      148 -   - **NPI** must be 10 digits with a valid check digit. Space
+          -s and dashes are removed, and nothing else is changed.        
+      145 +   - **Names** may contain letters, spaces, apostrophes, hyphe
+          +ns and periods, so `O'Brien`, `Smith-Jones` and `José` all pas
+          +s. Digits and other symbols fail. Credentials such as MD, DPM,
+          + NP and PA-C are removed from the provider's name. Some creden
+          +tials are also surnames (DO, CO, PA, PT, OD, DC, MS, OT). At t
+          +he end of a name without a comma, such a token is removed only
+          + when it is dotted (`D.O.`) or in capitals after a mixed-case 
+          +name (`John Smith DO`). Written as a name (`Minh Anh Do`) it i
+          +s kept. In an all-capitals name (`MINH ANH DO`) it can't be to
+          +ld apart, so the field is left empty with an `ambiguous` issue
+          +.                                                             
+      146 +   - **A patient name written as `LAST, FIRST`**, such as `DOE
+          +, JANE M`, in either name field fills both: last name `DOE`, f
+          +irst name `JANE`. A trailing middle initial is dropped, and th
+          +e case is kept as written. If the other name field disagrees (
+          +ignoring case), that field is left empty with an `ambiguous` i
+          +ssue instead of picking one. A name with more than one comma, 
+          +or nothing on one side of it, fails as `invalid_format`. So do
+          +es a name where only a suffix follows the comma (`Smith, Jr.`,
+          + `King, III`): the suffix is never taken as a first name.     
+      147 +   - **Date of birth** must be a real date written month first
+          +, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-f
+          +irst dates like `25/12/1950` and two-digit years like `04/02/5
+          +0` are rejected rather than guessed. Dates in the future or mo
+          +re than 120 years ago are rejected too. A date with no separat
+          +ors must have exactly 8 digits (`19500402`), since `1950112` c
+          +ould be November 2 or January 12. Stray spaces around the sepa
+          +rators, as in `03 / 14 / 1961`, are removed. A date with lette
+          +rs where digits belong, such as `O3/14/1961` (letter O) or `03
+          +/l4/1961` (letter l), is flagged as `ocr_suspect`: the letters
+          + are never swapped for digits.                                
+      148 +   - **NPI** must be 10 digits (0-9 only, not digits from othe
+          +r scripts) with a valid check digit. Spaces and dashes are rem
+          +oved, and nothing else is changed.                            
+      149  3. **A value that fails is never fixed.** The field is saved e
+           mpty, and the order gets an issue `{field, code, raw_value, ev
+           idence, page}` that keeps the original text. Long text in an i
+           ssue is cut to 500 characters, and a page number outside the d
+           ocument is dropped.
+      150  4. **Status is worked out, never set.** An order is `complete`
+            only when all five fields have values and there are no issues
+           . Otherwise it is `needs_review`.
+      151 
+     ...
+      160  | `invalid_npi_checksum` | 10 digits, but the check digit is w
+           rong |
+      161  | `implausible_date` | Date of birth is in the future or more
+           than 120 years ago |
+      162  | `ocr_suspect` | Date of birth has letters where digits belon
+           g, such as `O3/14/1961`, likely a scanning error. Not correcte
+           d |
+      163 -| `ambiguous` | A `LAST, FIRST` patient name disagrees with th
+          -e other name field |                                          
+      163 +| `ambiguous` | A `LAST, FIRST` patient name disagrees with th
+          +e other name field, or an all-capitals provider name ends in a
+          + token that could be a credential or a surname, such as `MINH 
+          +ANH DO` |                                                     
+      164 
+      165  Other conflicting values aren't flagged as `ambiguous`. When a
+            document gives conflicting values, Gemini is told to return n
+           othing, so the field shows up as `missing`.
+      166 
+     ...
+      170 
+      171  | Status | `code` | When |
+      172  |---|---|---|
+      173 +| `400` | `bad_request` | An upload's `Content-Length` header 
+          +is not a number |                                             
+      174  | `401` | `unauthorized` | No token, a bad or expired token, o
+           r a wrong email or password |
+      175  | `404` | `not_found` | The order doesn't exist or belongs to
+           someone else. Another user's order returns 404, never 403, so
+           you can't tell whether it exists |
+      175 -| `409` | `conflict` | The email is already registered (case d
+          -oesn't matter) |                                              
+      176 -| `413` | `content_too_large` | The file is over 14 MB |      
+      176 +| `409` | `conflict` | The email is already registered (case d
+          +oesn't matter). Two sign-ups at once with the same email also 
+          +give one `409`, not a server error |                          
+      177 +| `411` | `length_required` | An upload was sent without `Cont
+          +ent-Length` (chunked) |                                       
+      178 +| `413` | `content_too_large` | The file is over 14 MB. An upl
+          +oad body over 14 MB plus 64 KB is refused from its `Content-Le
+          +ngth`, before the body is read and before the token is checked
+          + |                                                            
+      179  | `415` | `unsupported_media_type` | The file is not a PDF. Th
+           e service checks the file's contents, not its name or declared
+            type |
+      180  | `422` | `validation_error` | The request body or a query val
+           ue (such as `?status=`) is invalid, the file is missing, or a
+           `POST`/`PATCH` value fails a check. `detail` lists every faili
+           ng field, with its issue code |
+      181  | `422` | `unprocessable_content` | The PDF is empty, encrypte
+           d, unreadable, has no pages or has more than 50 pages |
+      182  | `502` | `bad_gateway` | Gemini returned a reply that doesn't
+            match the expected format, or rejected the request |
+      183  | `503` | `service_unavailable` | `GEMINI_API_KEY` is not set,
+            or Gemini is unavailable or rate-limited after a retry |
+      184  | `504` | `gateway_timeout` | Gemini didn't answer within 60 s
+           econds |
+      185 +| `500` | `internal_server_error` | An unexpected server error
+          +, such as a database failure. Nothing is saved, and the log re
+          +cords only the error type. Database errors never include the v
+          +alues sent |                                                  
+     … +39 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The subagent found 6 real problems. I reproduced each one, wrote a test that
+  failed on it, then fixed the code. Now 240 tests pass (207 before), and ruff 
+  check and ruff format --check are clean. Nothing is committed.
+
+  What was fixed
+
+  1. Patient data in logs when the database fails. A database error message
+     included the values being saved (names, date of birth, NPI), and that text
+     lands in the server's traceback logs. In app/db.py database errors now
+     leave the values out. In app/errors.py a new handler for any unexpected
+     error returns 500 {code, detail} and logs only the error type. Sign-up now
+     relies on the email's unique index and returns 409 when it's broken.
+     Before, two sign-ups at once with the same email gave a 500 that logged the
+     email.
+  2. Oversized uploads were read in full before anything was checked. FastAPI
+     writes the whole upload to disk before it checks the token. A new check in
+     app/upload.py (UploadSizeLimit, registered in app/factory.py) looks at the
+     Content-Length header first. Over 14 MB plus 64 KB gets a 413, with no
+     token needed. A missing header gets a 411 and a non-numeric one gets a 400.
+  3. A name suffix became the first name. "Smith, Jr." was saved as first name
+     "Jr.", and the order counted as complete. Now it fails as invalid_format.
+  4. Surnames that look like credentials were removed. "Minh Anh Do" was saved
+     as "Minh Anh". The fix in app/validators.py:
+     - A token like DO or CO at the end of a provider name is removed only when
+       it's dotted (D.O.), in capitals after a mixed-case name, or after a
+       comma.
+     - In an all-capitals name like MINH ANH DO it can't be told apart, so the
+       field is left empty with an ambiguous issue.
+  5. Dates with a missing digit were guessed. "1950112" was read as Nov 2 when
+     it could be Jan 12. A date with no separators must now have exactly 8
+     digits.
+  6. NPIs in other scripts' digits passed. Full-width and Arabic-Indic digits
+     were accepted and stored as written. Now only 0–9 count.
+
+  Tests
+  - New tests cover tokens that are expired, have no expiry, are unsigned, or
+    belong to a deleted user, plus database failures (500 body, no patient data
+    in logs or responses, upload path included).
+  - I replaced the old test_client_cannot_set_status_or_issues. It asserted
+    almost nothing, because its payload had no order fields. Two stronger tests
+    now cover create and edit, with status, issues, owner_id and id all checked.
+    The requirement itself didn't change.
+
+  README: I added the new rules, the 400/411/500 rows and the early 413 to the
+  error table, set the test count to 240, and added 9 known limits for findings
+  that weren't bugs as written. They include:
+  - several server workers with an empty JWT_SECRET
+  - uploads holding a worker for up to about 2 minutes
+  - the size check trusting Content-Length
+  - log-in timing showing which emails exist
+  - clearing a field with PATCH dropping its issue
+
+  Two things to decide
+  - No uploads without Content-Length: clients that stream uploads in pieces now
+    get 411. Normal clients (curl, browsers, httpx) send the header.
+  - ambiguous for provider names: I widened this issue code to all-capitals
+    names like MINH ANH DO. The README says so, but if you'd rather keep it for
+    patient names only, the other choice is invalid_format.
+
+  The CLAUDE.md layout list doesn't mention the new size check in app/upload.py
+  yet. Commit 0b97b66 "P6: review fixes" holds only the session export, so you
+  may want to amend it once you commit these changes.
+
+✻ Worked for 6m 36s · done 1:49 AM

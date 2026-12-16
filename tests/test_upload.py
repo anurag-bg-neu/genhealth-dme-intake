@@ -415,3 +415,45 @@ def test_upload_logs_no_patient_data(up, carol, reader, caplog):
     assert "invalid_npi_checksum" in text
     for phi in ("Jane", "Doe", "1950", "04/02", "Smith", "1234567890", "NPI:"):
         assert phi not in text
+
+
+# --- body size is checked before the body is read (review fix) ---
+
+
+def test_oversized_body_is_413_before_auth(up, reader):
+    data = b"%PDF-1.7\n" + b"0" * (MAX_UPLOAD_BYTES + 128 * 1024)
+    r = upload(up, {}, data)  # no token: the size check comes first, nothing is spooled
+    assert r.status_code == 413
+    assert r.json()["code"] == "content_too_large"
+    assert reader.calls == []
+
+
+def test_upload_without_content_length_is_411(up, carol, reader):
+    def body() -> Iterator[bytes]:
+        yield b'--x\r\nContent-Disposition: form-data; name="file"; filename="o.pdf"\r\n\r\n'
+        yield make_pdf()
+        yield b"\r\n--x--\r\n"
+
+    r = up.post(
+        "/orders/upload",
+        content=body(),
+        headers={**carol, "Content-Type": "multipart/form-data; boundary=x"},
+    )
+    assert r.status_code == 411
+    assert r.json()["code"] == "length_required"
+    assert reader.calls == []
+    assert order_count(up, carol) == 0
+
+
+def test_bad_content_length_is_400(up, carol, reader):
+    r = up.post(
+        "/orders/upload",
+        content=b"x",
+        headers={
+            **carol,
+            "Content-Type": "multipart/form-data; boundary=x",
+            "Content-Length": "-5",
+        },
+    )
+    assert r.status_code == 400
+    assert reader.calls == []

@@ -4,8 +4,10 @@ import io
 from typing import Any
 
 from fastapi import HTTPException, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 from pypdf import PdfReader as PypdfReader
 from pypdf.errors import PyPdfError
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.extraction import Extraction, GeminiReader, PdfReader
 from app.models import ORDER_FIELDS
@@ -15,6 +17,43 @@ MAX_UPLOAD_BYTES = 14 * 1024 * 1024  # Gemini's inline request limit
 MAX_PAGES = 50
 MAX_TEXT_CHARS = 500  # cap on raw_value and evidence kept in issues
 CHUNK = 1024 * 1024
+UPLOAD_PATH = "/orders/upload"
+MULTIPART_OVERHEAD = 64 * 1024  # boundaries and part headers around the file
+
+
+class UploadSizeLimit:
+    """Reject an oversized upload from its Content-Length, before the body is read.
+
+    FastAPI parses (and spools to disk) the whole multipart body before it runs any
+    dependency, auth included, so the 14 MB check in `read_pdf` alone comes too late.
+    A body without Content-Length (chunked) is refused with 411. The server (uvicorn)
+    does not accept more body bytes than Content-Length declares.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == UPLOAD_PATH:
+            error = self._check(dict(scope["headers"]).get(b"content-length"))
+            if error is not None:
+                await error(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _check(raw: bytes | None) -> JSONResponse | None:
+        if raw is None:
+            return _error(411, "length_required", "Content-Length is required")
+        if not raw.isdigit():
+            return _error(400, "bad_request", "Invalid Content-Length")
+        if int(raw) > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD:
+            return _error(413, "content_too_large", "File is larger than 14 MB")
+        return None
+
+
+def _error(status_code: int, code: str, detail: str) -> JSONResponse:
+    return JSONResponse({"code": code, "detail": detail}, status_code=status_code)
 
 
 def get_reader(request: Request) -> PdfReader:

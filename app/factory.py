@@ -9,6 +9,7 @@ from app.db import get_session, make_engine
 from app.errors import install_error_handlers
 from app.extraction import PdfReader
 from app.routers import auth, orders
+from app.upload import UploadSizeLimit
 
 
 def create_app(settings: Settings, reader: PdfReader | None = None) -> FastAPI:
@@ -26,6 +27,7 @@ def create_app(settings: Settings, reader: PdfReader | None = None) -> FastAPI:
     app.state.engine = engine
     app.state.reader = reader
     install_error_handlers(app)
+    app.add_middleware(UploadSizeLimit)
     app.include_router(auth.router)
     app.include_router(orders.router)
 

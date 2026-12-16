@@ -1,3 +1,4 @@
+import logging
 from http import HTTPStatus
 
 from fastapi import FastAPI, Request
@@ -6,6 +7,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.validators import ISSUE_MESSAGES, Issue
+
+logger = logging.getLogger(__name__)
 
 
 class FieldValidationError(Exception):
@@ -38,6 +41,14 @@ def install_error_handlers(app: FastAPI) -> None:
     async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         errors = [{"loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]
         return JSONResponse({"code": "validation_error", "detail": errors}, status_code=422)
+
+    @app.exception_handler(Exception)
+    async def server_error(_: Request, exc: Exception) -> JSONResponse:
+        # The exception class only: messages can carry request values.
+        logger.error("Unhandled %s", type(exc).__name__)
+        return JSONResponse(
+            {"code": "internal_server_error", "detail": "Internal server error"}, status_code=500
+        )
 
     @app.exception_handler(FieldValidationError)
     async def field_validation_error(_: Request, exc: FieldValidationError) -> JSONResponse:

@@ -7,9 +7,11 @@ from sqlmodel import Session, create_engine
 
 
 def make_engine(database_url: str) -> Engine:
+    # hide_parameters: database errors otherwise quote the bound values (patient data)
+    # in their message, which ends up in tracebacks and logs.
     if not database_url.startswith("sqlite"):
-        return create_engine(database_url)
-    kwargs: dict = {"connect_args": {"check_same_thread": False}}
+        return create_engine(database_url, hide_parameters=True)
+    kwargs: dict = {"connect_args": {"check_same_thread": False}, "hide_parameters": True}
     if database_url in ("sqlite://", "sqlite:///:memory:"):
         kwargs["poolclass"] = StaticPool  # one shared in-memory DB
     return create_engine(database_url, **kwargs)
