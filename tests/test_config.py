@@ -28,3 +28,16 @@ def test_settings_read_env_vars(monkeypatch):
 def test_network_is_blocked():
     with pytest.raises(RuntimeError):
         socket.create_connection(("example.com", 443))
+
+
+def test_empty_gemini_model_in_env_file_uses_default(tmp_path):
+    env_file = tmp_path / "template.env"
+    env_file.write_text("GEMINI_API_KEY=k\nGEMINI_MODEL=\nJWT_SECRET=\n")
+    s = Settings(_env_file=env_file)
+    assert s.gemini_model == "gemini-3.1-flash-lite"
+    assert s.gemini_api_key == "k"
+
+
+def test_empty_gemini_model_env_var_uses_default(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "")
+    assert Settings(_env_file=None).gemini_model == "gemini-3.1-flash-lite"

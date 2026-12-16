@@ -14,7 +14,10 @@ class Settings(BaseSettings):
     Tests build `Settings(_env_file=None, ...)` so they never read `.env`.
     """
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # env_ignore_empty: an empty value (e.g. `GEMINI_MODEL=`) means "use the default".
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True
+    )
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.1-flash-lite"

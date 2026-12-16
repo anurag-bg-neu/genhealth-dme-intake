@@ -32,12 +32,12 @@ You need a Gemini API key from [Google AI Studio](https://aistudio.google.com/ap
    cp .env.example .env
    ```
 
-   Open `.env` and fill in `GEMINI_API_KEY=your-key`. You can leave the other two lines empty:
+   Open `.env` and fill in `GEMINI_API_KEY=your-key`. You can leave the other lines as they are:
 
    | Variable | If left empty |
    |---|---|
    | `GEMINI_API_KEY` | The app still starts, but uploads return `503` |
-   | `GEMINI_MODEL` | Uses `gemini-3.1-flash-lite` |
+   | `GEMINI_MODEL` | Uses `gemini-3.1-flash-lite` (the template already sets it) |
    | `JWT_SECRET` | The app makes up a random one each time it starts, so you have to log in again after a restart |
 
 4. Start the server:
@@ -82,7 +82,7 @@ If you'd rather not use curl, open http://127.0.0.1:8000/docs in a browser:
 
 ### What the sample returns
 
-`samples/sample_dme_order.pdf` is a three-page faxed order. Uploading it saves this order (the timestamps will differ):
+`samples/sample_dme_order.pdf` is a faxed order: three pages of fax plus a blank fourth page. Uploading it saves this order (the timestamps will differ):
 
 ```json
 {
@@ -178,14 +178,14 @@ Every error has the same shape, `{"code": "...", "detail": "..."}`. Errors never
 | `503` | `service_unavailable` | `GEMINI_API_KEY` is not set, or Gemini is unavailable or rate-limited after a retry |
 | `504` | `gateway_timeout` | Gemini didn't answer within 60 seconds |
 
-The file is checked before Gemini is called. When Gemini fails, nothing is saved. A rate limit or server error from Gemini gets one retry, two attempts in all.
+Once a key is set, the file is checked before Gemini is called. Without a key, every upload returns `503` before any file check, so the `413`, `415` and `422` file errors only appear with a key. When Gemini fails, nothing is saved. A rate limit or server error from Gemini gets one retry, two attempts in all.
 
 ## Tests
 
 The tests need no API key and no network:
 
 ```bash
-uv run pytest       # 152 tests
+uv run pytest       # 154 tests
 uv run ruff check   # lint
 ```
 
@@ -236,6 +236,7 @@ I built this with Claude Code, one session per phase, and committed after each p
 | [02-skeleton.txt](docs/agent-sessions/02-skeleton.txt) | Scaffold: settings, sign-up and log-in, per-user order endpoints, health check, tests, and [CLAUDE.md](CLAUDE.md) with the agent's rules |
 | [03-validators.txt](docs/agent-sessions/03-validators.txt) | Asked how NPI check digits and date formats work, then had the agent write failing tests first, then the checks |
 | [03b-manual-testing-app.txt](docs/agent-sessions/03b-manual-testing-app.txt) | Commands for testing the app by hand |
+| [05b-readme-check.txt](docs/agent-sessions/05b-readme-check.txt) | This README: written from the code and tests, then tested end to end by a subagent following it as a new user, with the real sample upload |
 | [04-extraction.txt](docs/agent-sessions/04-extraction.txt) | The upload endpoint: Gemini reading, retries and timeouts, error mapping, and tests with a fake Gemini |
 
 Some sessions contain the full history of earlier ones, because they were exported from the same conversation.
