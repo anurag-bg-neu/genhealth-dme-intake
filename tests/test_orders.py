@@ -72,11 +72,5 @@ def test_missing_order_is_404(client, alice):
     assert client.get("/orders/999", headers=alice).status_code == 404
 
 
-def test_upload_is_501(client, alice):
-    r = client.post("/orders/upload", headers=alice)
-    assert r.status_code == 501
-    assert r.json()["code"] == "not_implemented"
-
-
 def test_upload_requires_auth(client):
     assert client.post("/orders/upload").status_code == 401

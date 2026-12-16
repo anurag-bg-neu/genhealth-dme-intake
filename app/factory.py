@@ -7,10 +7,12 @@ from sqlmodel import Session, SQLModel
 from app.config import Settings
 from app.db import get_session, make_engine
 from app.errors import install_error_handlers
+from app.extraction import PdfReader
 from app.routers import auth, orders
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: Settings, reader: PdfReader | None = None) -> FastAPI:
+    """Build the app. `reader` replaces the Gemini reader (tests pass a fake)."""
     engine = make_engine(settings.database_url)
 
     @asynccontextmanager
@@ -22,6 +24,7 @@ def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="DME Order Intake", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.engine = engine
+    app.state.reader = reader
     install_error_handlers(app)
     app.include_router(auth.router)
     app.include_router(orders.router)
