@@ -52,11 +52,21 @@ class Order(OrderFields, table=True):
 # --- API schemas (owner_id, status and issues are never client-writable) ---
 
 
-class OrderCreate(OrderFields):
+class OrderInput(BaseModel):
+    """Raw client input. `app.validators` checks and normalizes it before it is saved."""
+
+    patient_first_name: str | None = PydField(default=None, max_length=300)
+    patient_last_name: str | None = PydField(default=None, max_length=300)
+    patient_dob: str | None = PydField(default=None, max_length=50)
+    provider_name: str | None = PydField(default=None, max_length=300)
+    provider_npi: str | None = PydField(default=None, max_length=50)
+
+
+class OrderCreate(OrderInput):
     pass
 
 
-class OrderUpdate(OrderFields):
+class OrderUpdate(OrderInput):
     pass
 
 

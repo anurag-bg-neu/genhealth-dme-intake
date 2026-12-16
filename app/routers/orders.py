@@ -2,8 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlmodel import Session, select
 
 from app.db import get_session
+from app.errors import FieldValidationError
 from app.models import Order, OrderCreate, OrderRead, OrderUpdate, User, derive_status, utcnow
 from app.security import get_current_user
+from app.validators import IssueCode, validate_fields
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
@@ -23,13 +25,26 @@ def upload_order(user: User = Depends(get_current_user)) -> None:
     raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "PDF upload is not implemented yet")
 
 
+def _validated(raw: dict) -> dict:
+    """Run the field validators on client input. Any invalid value rejects the request.
+
+    A missing value (null or blank) is allowed: the field stays null and the order
+    stays `needs_review`.
+    """
+    values, issues = validate_fields(raw)
+    invalid = [i for i in issues if i.code != IssueCode.missing]
+    if invalid:
+        raise FieldValidationError(invalid)
+    return values
+
+
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)
 def create_order(
     body: OrderCreate,
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> Order:
-    order = Order(**body.model_dump(), owner_id=user.id, issues=[])
+    order = Order(**_validated(body.model_dump()), owner_id=user.id, issues=[])
     order.status = derive_status(order)
     session.add(order)
     session.commit()
@@ -71,11 +86,10 @@ def update_order(
     user: User = Depends(get_current_user),
 ) -> Order:
     order = _get_owned(session, order_id, user)
-    changes = body.model_dump(exclude_unset=True)
+    changes = _validated(body.model_dump(exclude_unset=True))
     for field, value in changes.items():
         setattr(order, field, value)
-    # A reviewer edit replaces the extracted value, so its old issues no longer apply.
-    # TODO(P3): re-validate the edited fields instead of trusting them.
+    # A validated edit replaces the extracted value, so its old issues no longer apply.
     order.issues = [i for i in order.issues if i.get("field") not in changes]
     order.status = derive_status(order)
     order.updated_at = utcnow()
