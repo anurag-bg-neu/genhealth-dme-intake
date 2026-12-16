@@ -1,0 +1,1 @@
+{ "permissions": { "deny": ["Read(./.env)", "Bash(cat .env*)", "Bash(git add -f*)"] } }
