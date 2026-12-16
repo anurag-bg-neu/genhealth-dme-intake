@@ -1,6 +1,6 @@
 # DME Order Intake: agent guide
 
-FastAPI + SQLModel + SQLite, managed with uv. Plan: `docs/plan.md`. Requirements: `docs/requirements.md`. Decisions: `docs/decisions.md`.
+FastAPI + SQLModel + SQLite, managed with uv. User guide: `README.md`. Plan: `docs/plan.md`. Requirements: `docs/requirements.md`. Decisions: `docs/decisions.md`. Exported agent sessions: `docs/agent-sessions/`.
 
 ## Commands
 
@@ -18,11 +18,16 @@ Done check before every commit: `uv run ruff check` and `uv run pytest` both pas
 ## Layout
 
 - `app/config.py`: `Settings` (env + `.env`). An empty `JWT_SECRET` becomes a random secret.
-- `app/factory.py`: `create_app(settings)`. `app/main.py` is the only module that reads real settings.
+- `app/factory.py`: `create_app(settings, reader=None)`. `app/main.py` is the only module that reads real settings.
+- `app/db.py`: engine and session dependency.
 - `app/models.py`: `User`, `Order`, API schemas, `derive_status`.
 - `app/security.py`: password hashing, JWT, `get_current_user`.
+- `app/validators.py`: name, DOB and NPI checks, `IssueCode`, `validate_fields`. Invalid means `None` plus an issue, never a repair.
+- `app/extraction.py`: `PdfReader` protocol, `GeminiReader` (prompt, JSON schema, 60 s timeout, one retry on 429/5xx) and the 502/503/504 errors.
+- `app/upload.py`: PDF checks (magic bytes, 14 MB, 50 pages, encrypted) and turning an extraction into values plus issues.
 - `app/routers/`: `auth` (register, token) and `orders` (CRUD, upload).
 - `app/errors.py`: every error body is `{code, detail}`.
+- `samples/sample_dme_order.pdf`: the manual upload check (expected result in `README.md`).
 
 ## Rules
 
@@ -33,3 +38,4 @@ Done check before every commit: `uv run ruff check` and `uv run pytest` both pas
 - **Test isolation**: tests must not depend on each other or on run order. No shared state between tests, and never import `app.main` in tests.
 - Every order query is scoped by `owner_id`. Another user's order returns 404, not 403.
 - `status` and `issues` are server-derived, never client-writable.
+- **README describes only tested behavior.** When behavior changes, update `README.md` (endpoints, errors, issue codes, test count) in the same commit. The real-Gemini sample result is the one manual check: say so where it is described.
