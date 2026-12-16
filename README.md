@@ -129,9 +129,9 @@ Every `/orders` endpoint needs `Authorization: Bearer <token>`.
 | `POST` | `/auth/token` | Logs in with form fields `username` (your email) and `password`, and returns `{access_token, token_type}` | `200` |
 | `POST` | `/orders/upload` | Takes a PDF as the multipart field `file`, reads the fields and saves an order | `201` |
 | `POST` | `/orders` | Creates an order from JSON. Any field can be left out | `201` |
-| `GET` | `/orders` | Lists your orders, with `?limit=` and `?offset=` | `200` |
+| `GET` | `/orders` | Lists your orders, newest first, with `?limit=`, `?offset=` and `?status=complete` or `?status=needs_review`. Any other status is a `422` | `200` |
 | `GET` | `/orders/{id}` | Gets one of your orders | `200` |
-| `PATCH` | `/orders/{id}` | Changes the fields you send, checks them again and works out the status again | `200` |
+| `PATCH` | `/orders/{id}` | Checks the fields you send, saves them, clears the issues for those fields and works out the status again. Issues on fields you didn't send stay | `200` |
 | `DELETE` | `/orders/{id}` | Deletes an order | `204` |
 
 An order has the five fields, plus `id`, `status`, `issues`, `created_at` and `updated_at`. The server sets `status` and `issues`. If a client sends them, they are ignored.
@@ -143,7 +143,8 @@ Gemini only reads the document. Python code decides whether each value is valid.
 1. **Gemini reads.** For each field, Gemini returns the text exactly as written, the line it came from and the page number. The instructions tell it to pick the ordering provider, never the referring one, to copy text without fixing it, and to return nothing when a value is missing, unclear or conflicting.
 2. **Python checks.** The checks always give the same answer for the same input:
    - **Names** may contain letters, spaces, apostrophes, hyphens and periods, so `O'Brien`, `Smith-Jones` and `José` all pass. Digits and other symbols fail. Credentials such as MD, DPM, NP and PA-C are removed from the provider's name.
-   - **Date of birth** must be a real date written month first, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-first dates like `25/12/1950` and two-digit years like `04/02/50` are rejected rather than guessed. Dates in the future or more than 120 years ago are rejected too.
+   - **A patient name written as `LAST, FIRST`**, such as `DOE, JANE M`, in either name field fills both: last name `DOE`, first name `JANE`. A trailing middle initial is dropped, and the case is kept as written. If the other name field disagrees (ignoring case), that field is left empty with an `ambiguous` issue instead of picking one. A name with more than one comma, or nothing on one side of it, fails as `invalid_format`.
+   - **Date of birth** must be a real date written month first, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-first dates like `25/12/1950` and two-digit years like `04/02/50` are rejected rather than guessed. Dates in the future or more than 120 years ago are rejected too. Stray spaces around the separators, as in `03 / 14 / 1961`, are removed. A date with letters where digits belong, such as `O3/14/1961` (letter O) or `03/l4/1961` (letter l), is flagged as `ocr_suspect`: the letters are never swapped for digits.
    - **NPI** must be 10 digits with a valid check digit. Spaces and dashes are removed, and nothing else is changed.
 3. **A value that fails is never fixed.** The field is saved empty, and the order gets an issue `{field, code, raw_value, evidence, page}` that keeps the original text. Long text in an issue is cut to 500 characters, and a page number outside the document is dropped.
 4. **Status is worked out, never set.** An order is `complete` only when all five fields have values and there are no issues. Otherwise it is `needs_review`.
@@ -158,8 +159,10 @@ Uploads and manual entry behave differently on purpose. An upload with bad value
 | `invalid_format` | Not a usable name, date or 10-digit NPI |
 | `invalid_npi_checksum` | 10 digits, but the check digit is wrong |
 | `implausible_date` | Date of birth is in the future or more than 120 years ago |
+| `ocr_suspect` | Date of birth has letters where digits belong, such as `O3/14/1961`, likely a scanning error. Not corrected |
+| `ambiguous` | A `LAST, FIRST` patient name disagrees with the other name field |
 
-`ambiguous` is also defined in the code, but nothing produces it yet. When a document gives conflicting values, Gemini is told to return nothing, so the field shows up as `missing`.
+Other conflicting values aren't flagged as `ambiguous`. When a document gives conflicting values, Gemini is told to return nothing, so the field shows up as `missing`.
 
 ## Errors
 
@@ -172,7 +175,7 @@ Every error has the same shape, `{"code": "...", "detail": "..."}`. Errors never
 | `409` | `conflict` | The email is already registered (case doesn't matter) |
 | `413` | `content_too_large` | The file is over 14 MB |
 | `415` | `unsupported_media_type` | The file is not a PDF. The service checks the file's contents, not its name or declared type |
-| `422` | `validation_error` | The request body is invalid, the file is missing, or a `POST`/`PATCH` value fails a check. `detail` lists every failing field, with its issue code |
+| `422` | `validation_error` | The request body or a query value (such as `?status=`) is invalid, the file is missing, or a `POST`/`PATCH` value fails a check. `detail` lists every failing field, with its issue code |
 | `422` | `unprocessable_content` | The PDF is empty, encrypted, unreadable, has no pages or has more than 50 pages |
 | `502` | `bad_gateway` | Gemini returned a reply that doesn't match the expected format, or rejected the request |
 | `503` | `service_unavailable` | `GEMINI_API_KEY` is not set, or Gemini is unavailable or rate-limited after a retry |
@@ -185,14 +188,14 @@ Once a key is set, the file is checked before Gemini is called. Without a key, e
 The tests need no API key and no network:
 
 ```bash
-uv run pytest       # 154 tests
+uv run pytest       # 207 tests
 uv run ruff check   # lint
 ```
 
 The tests never read `.env`, block every network connection, use a fresh in-memory database for each test, and replace Gemini with a fake. They cover:
 
 - sign-up and log-in
-- order create, read, list, edit and delete
+- order create, read, list (with the status filter), edit and delete
 - per-user access
 - every check above
 - the upload flow
@@ -220,7 +223,9 @@ More detail is in [docs/decisions.md](docs/decisions.md).
 - **Patient data goes to Google.** Don't upload real patient records without a signed agreement with Google that covers health data.
 - **Gemini can misread a document.** The checks catch values that are impossible or badly formed, but not a wrong name that still looks like a name, or a wrong date that is still plausible. Someone should still look over results before they're used.
 - **Dates are read month first only.** A document that writes the day first is flagged for review instead of being read.
-- **Conflicting values aren't flagged as conflicts.** They come back as missing (see `ambiguous` above).
+- **Most conflicting values aren't flagged as conflicts.** They come back as missing. Only a `LAST, FIRST` name that disagrees with the other name field is `ambiguous`.
+- **Names without a comma are never reordered.** `JANE DOE` written in one field is not split, since the order can't be told apart reliably.
+- **Scanning errors are flagged, not fixed.** `ocr_suspect` covers only dates of birth; letters in an NPI are reported as `invalid_format`.
 - **The provider number is checked for its form, not looked up.** A well-formed number that belongs to no one, or to a different provider, passes.
 - **Size limits.** Files can be up to 14 MB and 50 pages, and a single read must finish within 60 seconds.
 - **Not built for heavy use.** The single database file doesn't handle many writes at once. There's no way to upgrade the database layout without starting over, and no rate limiting or password reset.

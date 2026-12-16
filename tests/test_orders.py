@@ -74,3 +74,53 @@ def test_missing_order_is_404(client, alice):
 
 def test_upload_requires_auth(client):
     assert client.post("/orders/upload").status_code == 401
+
+
+# --- status filter ---
+
+
+def _make(client, headers, n_complete: int, n_review: int) -> tuple[list[int], list[int]]:
+    done = [
+        client.post("/orders", json=FULL, headers=headers).json()["id"] for _ in range(n_complete)
+    ]
+    todo = [client.post("/orders", json={}, headers=headers).json()["id"] for _ in range(n_review)]
+    return done, todo
+
+
+def test_list_filters_by_status(client, alice):
+    done, todo = _make(client, alice, 2, 3)
+    got = client.get("/orders?status=complete", headers=alice).json()
+    assert sorted(o["id"] for o in got) == sorted(done)
+    assert {o["status"] for o in got} == {"complete"}
+    got = client.get("/orders?status=needs_review", headers=alice).json()
+    assert sorted(o["id"] for o in got) == sorted(todo)
+    assert len(client.get("/orders", headers=alice).json()) == 5
+
+
+def test_status_filter_with_pagination(client, alice):
+    _make(client, alice, 1, 3)
+    assert len(client.get("/orders?status=needs_review&limit=2", headers=alice).json()) == 2
+    page2 = client.get("/orders?status=needs_review&limit=2&offset=2", headers=alice).json()
+    assert len(page2) == 1
+
+
+def test_status_filter_is_owner_scoped(client, alice, bob):
+    _make(client, alice, 1, 1)
+    assert client.get("/orders?status=complete", headers=bob).json() == []
+    assert client.get("/orders?status=needs_review", headers=bob).json() == []
+
+
+def test_unknown_status_filter_is_422(client, alice):
+    r = client.get("/orders?status=done", headers=alice)
+    assert r.status_code == 422
+    assert r.json()["code"] == "validation_error"
+
+
+def test_patch_moves_order_between_status_filters(client, alice):
+    oid = client.post("/orders", json={"patient_first_name": "Jane"}, headers=alice).json()["id"]
+    assert [o["id"] for o in client.get("/orders?status=needs_review", headers=alice).json()] == [
+        oid
+    ]
+    client.patch(f"/orders/{oid}", json=FULL, headers=alice)
+    assert client.get("/orders?status=needs_review", headers=alice).json() == []
+    assert [o["id"] for o in client.get("/orders?status=complete", headers=alice).json()] == [oid]

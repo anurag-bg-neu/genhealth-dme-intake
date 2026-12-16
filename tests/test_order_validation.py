@@ -85,3 +85,56 @@ def test_patch_null_makes_order_need_review(client, alice):
     assert r.status_code == 200
     assert r.json()["provider_npi"] is None
     assert r.json()["status"] == "needs_review"
+
+
+# --- names, OCR dates and PATCH re-checks through the API ---
+
+
+def test_post_splits_last_comma_first(client, alice):
+    body = {**GOOD, "patient_first_name": None, "patient_last_name": "PATEL, RAVI K"}
+    r = client.post("/orders", json=body, headers=alice)
+    assert r.status_code == 201, r.text
+    assert r.json()["patient_first_name"] == "RAVI"
+    assert r.json()["patient_last_name"] == "PATEL"
+    assert r.json()["status"] == "complete"
+
+
+def test_post_conflicting_names_is_422(client, alice):
+    body = {**GOOD, "patient_first_name": "Asha", "patient_last_name": "Patel, Ravi"}
+    r = client.post("/orders", json=body, headers=alice)
+    assert r.status_code == 422
+    assert _issue_codes(r) == {"patient_first_name": "ambiguous"}
+    assert "Asha" not in r.text and "Ravi" not in r.text
+    assert client.get("/orders", headers=alice).json() == []
+
+
+def test_post_ocr_noisy_dob_is_422(client, alice):
+    r = client.post("/orders", json={**GOOD, "patient_dob": "O3/14/1961"}, headers=alice)
+    assert r.status_code == 422
+    assert _issue_codes(r) == {"patient_dob": "ocr_suspect"}
+    assert "O3/14/1961" not in r.text
+
+
+def test_patch_one_name_as_last_comma_first_sets_both(client, alice):
+    oid = client.post("/orders", json=GOOD, headers=alice).json()["id"]
+    r = client.patch(f"/orders/{oid}", json={"patient_last_name": "Patel, Ravi"}, headers=alice)
+    assert r.status_code == 200, r.text
+    assert (r.json()["patient_first_name"], r.json()["patient_last_name"]) == ("Ravi", "Patel")
+    assert r.json()["status"] == "complete"
+
+
+def test_patch_ocr_noisy_dob_is_422_and_order_unchanged(client, alice):
+    oid = client.post("/orders", json=GOOD, headers=alice).json()["id"]
+    r = client.patch(f"/orders/{oid}", json={"patient_dob": "O3/14/1961"}, headers=alice)
+    assert r.status_code == 422
+    order = client.get(f"/orders/{oid}", headers=alice).json()
+    assert order["patient_dob"] == "1950-04-02"
+    assert order["status"] == "complete"
+
+
+def test_patch_normalizes_edited_value(client, alice):
+    oid = client.post("/orders", json=GOOD, headers=alice).json()["id"]
+    r = client.patch(f"/orders/{oid}", json={"patient_dob": "03 / 14 / 1961"}, headers=alice)
+    assert r.status_code == 200
+    assert r.json()["patient_dob"] == "1961-03-14"
+    assert r.json()["status"] == "complete"

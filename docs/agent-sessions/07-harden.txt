@@ -1,0 +1,743 @@
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Opus 5.5 · Claude Enterprise
+ ▝▝   ▝▝   ~/Desktop/genhealth-dme-intake
+
+
+❯ /clear                                                                        
+
+❯ With failing tests first: split "DOE, JANE M" names into first and last;      
+  parse or flag OCR-noisy dates like "O3/14/1961", never guess; PATCH re-checks 
+  edited fields and recomputes status; add GET /orders?status= filter. Nothing  
+  sample-specific. Update README if behavior changes. Run pytest and ruff.      
+  Don't commit.                                                                 
+
+  Listed 1 directory, ran 4 shell commands (ctrl+o to expand)
+
+⏺ PATCH already re-validates and rejects O3/14/1961, so I'm pinning that with
+  tests and adding a flag for OCR dates with letters in digit positions, then
+  writing the failing tests first. · summary
+
+⏺ Bash(cat >> tests/test_validators.py <<'EOF'…)
+  ⎿  Updated tests/test_validators.py +122
+      210          "evidence": None,
+      211          "page": None,
+      212      }
+      213 +                                                              
+      214 +                                                              
+      215 +# --- "LAST, FIRST" patient names ---                         
+      216 +                                                              
+      217 +NAMES = ("patient_first_name", "patient_last_name")           
+      218 +                                                              
+      219 +                                                              
+      220 +def _names(raw: dict) -> tuple[dict, list]:                   
+      221 +    values, issues = validate_fields(raw, today=TODAY)        
+      222 +    return {k: values.get(k) for k in NAMES}, [(i.field, i.cod
+          +e) for i in issues]                                           
+      223 +                                                              
+      224 +                                                              
+      225 +@pytest.mark.parametrize(                                     
+      226 +    ("raw", "first", "last"),                                 
+      227 +    [                                                         
+      228 +        ("DOE, JANE M", "JANE", "DOE"),                       
+      229 +        ("Roe, Ann B.", "Ann", "Roe"),                        
+      230 +        ("Kowalski, Mary Ann", "Mary Ann", "Kowalski"),       
+      231 +        ("O'Brien-Hale, Siobhan", "Siobhan", "O'Brien-Hale"), 
+      232 +        ("  Nguyen ,  Bao   T  ", "Bao", "Nguyen"),           
+      233 +        ("Li, M", "M", "Li"),  # a lone initial is the first n
+          +ame, not dropped                                              
+      234 +    ],                                                        
+      235 +)                                                             
+      236 +def test_last_comma_first_is_split(raw, first, last):         
+      237 +    assert _names({"patient_first_name": raw, "patient_last_na
+          +me": raw}) == (                                               
+      238 +        {"patient_first_name": first, "patient_last_name": las
+          +t},                                                           
+      239 +        [],                                                   
+      240 +    )                                                         
+      241 +                                                              
+      242 +                                                              
+      243 +@pytest.mark.parametrize("field", NAMES)                      
+      244 +def test_split_fills_the_other_name_field(field):             
+      245 +    other = next(f for f in NAMES if f != field)              
+      246 +    for blank in (None, "", "  "):                            
+      247 +        assert _names({field: "Okafor, Chidi", other: blank}) 
+          +== (                                                          
+      248 +            {"patient_first_name": "Chidi", "patient_last_name
+          +": "Okafor"},                                                 
+      249 +            [],                                               
+     … +85 lines (ctrl+o to expand)
+  ⎿  Updated tests/test_order_validation.py +53
+       85      assert r.status_code == 200
+       86      assert r.json()["provider_npi"] is None
+       87      assert r.json()["status"] == "needs_review"
+       88 +                                                              
+       89 +                                                              
+       90 +# --- names, OCR dates and PATCH re-checks through the API ---
+       91 +                                                              
+       92 +                                                              
+       93 +def test_post_splits_last_comma_first(client, alice):         
+       94 +    body = {**GOOD, "patient_first_name": None, "patient_last_
+          +name": "PATEL, RAVI K"}                                       
+       95 +    r = client.post("/orders", json=body, headers=alice)      
+       96 +    assert r.status_code == 201, r.text                       
+       97 +    assert r.json()["patient_first_name"] == "RAVI"           
+       98 +    assert r.json()["patient_last_name"] == "PATEL"           
+       99 +    assert r.json()["status"] == "complete"                   
+      100 +                                                              
+      101 +                                                              
+      102 +def test_post_conflicting_names_is_422(client, alice):        
+      103 +    body = {**GOOD, "patient_first_name": "Asha", "patient_las
+          +t_name": "Patel, Ravi"}                                       
+      104 +    r = client.post("/orders", json=body, headers=alice)      
+      105 +    assert r.status_code == 422                               
+      106 +    assert _issue_codes(r) == {"patient_first_name": "ambiguou
+          +s"}                                                           
+      107 +    assert "Asha" not in r.text and "Ravi" not in r.text      
+      108 +    assert client.get("/orders", headers=alice).json() == []  
+      109 +                                                              
+      110 +                                                              
+      111 +def test_post_ocr_noisy_dob_is_422(client, alice):            
+      112 +    r = client.post("/orders", json={**GOOD, "patient_dob": "O
+          +3/14/1961"}, headers=alice)                                   
+      113 +    assert r.status_code == 422                               
+      114 +    assert _issue_codes(r) == {"patient_dob": "ocr_suspect"}  
+      115 +    assert "O3/14/1961" not in r.text                         
+      116 +                                                              
+      117 +                                                              
+      118 +def test_patch_one_name_as_last_comma_first_sets_both(client, 
+          +alice):                                                       
+      119 +    oid = client.post("/orders", json=GOOD, headers=alice).jso
+          +n()["id"]                                                     
+      120 +    r = client.patch(f"/orders/{oid}", json={"patient_last_nam
+          +e": "Patel, Ravi"}, headers=alice)                            
+      121 +    assert r.status_code == 200, r.text                       
+      122 +    assert (r.json()["patient_first_name"], r.json()["patient_
+          +last_name"]) == ("Ravi", "Patel")                             
+      123 +    assert r.json()["status"] == "complete"                   
+      124 +                                                              
+     … +16 lines (ctrl+o to expand)
+  ⎿  Updated tests/test_orders.py +48
+       74 
+       75  def test_upload_requires_auth(client):
+       76      assert client.post("/orders/upload").status_code == 401
+       77 +                                                              
+       78 +                                                              
+       79 +# --- status filter ---                                       
+       80 +                                                              
+       81 +                                                              
+       82 +def _make(client, headers, n_complete: int, n_review: int) -> 
+          +tuple[list[int], list[int]]:                                  
+       83 +    done = [client.post("/orders", json=FULL, headers=headers)
+          +.json()["id"] for _ in range(n_complete)]                     
+       84 +    todo = [client.post("/orders", json={}, headers=headers).j
+          +son()["id"] for _ in range(n_review)]                         
+       85 +    return done, todo                                         
+       86 +                                                              
+       87 +                                                              
+       88 +def test_list_filters_by_status(client, alice):               
+       89 +    done, todo = _make(client, alice, 2, 3)                   
+       90 +    got = client.get("/orders?status=complete", headers=alice)
+          +.json()                                                       
+       91 +    assert sorted(o["id"] for o in got) == sorted(done)       
+       92 +    assert {o["status"] for o in got} == {"complete"}         
+       93 +    got = client.get("/orders?status=needs_review", headers=al
+          +ice).json()                                                   
+       94 +    assert sorted(o["id"] for o in got) == sorted(todo)       
+       95 +    assert len(client.get("/orders", headers=alice).json()) ==
+          + 5                                                            
+       96 +                                                              
+       97 +                                                              
+       98 +def test_status_filter_with_pagination(client, alice):        
+       99 +    _make(client, alice, 1, 3)                                
+      100 +    assert len(client.get("/orders?status=needs_review&limit=2
+          +", headers=alice).json()) == 2                                
+      101 +    page2 = client.get("/orders?status=needs_review&limit=2&of
+          +fset=2", headers=alice).json()                                
+      102 +    assert len(page2) == 1                                    
+      103 +                                                              
+      104 +                                                              
+      105 +def test_status_filter_is_owner_scoped(client, alice, bob):   
+      106 +    _make(client, alice, 1, 1)                                
+      107 +    assert client.get("/orders?status=complete", headers=bob).
+          +json() == []                                                  
+      108 +    assert client.get("/orders?status=needs_review", headers=b
+          +ob).json() == []                                              
+      109 +                                                              
+      110 +                                                              
+      111 +def test_unknown_status_filter_is_422(client, alice):         
+      112 +    r = client.get("/orders?status=done", headers=alice)      
+      113 +    assert r.status_code == 422                               
+     … +11 lines (ctrl+o to expand)
+
+⏺ Now upload-path tests (split, conflict, OCR date, and PATCH re-check on
+  uploaded orders):
+
+⏺ Update(tests/test_upload.py)
+  ⎿  Added 91 lines
+      192      assert r.json()["issues"] == []
+      193 
+      194 
+      195 +def test_last_comma_first_name_is_split(up, carol, reader):   
+      196 +    whole = field("NAKAMURA, KENJI T", evidence="Patient: NAKA
+          +MURA, KENJI T")                                               
+      197 +    reader.result = Extraction(                               
+      198 +        **{**GOOD.model_dump(), "patient_first_name": None, "p
+          +atient_last_name": whole}                                     
+      199 +    )                                                         
+      200 +    body = upload(up, carol, make_pdf()).json()               
+      201 +    assert body["patient_first_name"] == "KENJI"              
+      202 +    assert body["patient_last_name"] == "NAKAMURA"            
+      203 +    assert body["status"] == "complete"                       
+      204 +    assert body["issues"] == []                               
+      205 +                                                              
+      206 +                                                              
+      207 +def test_conflicting_name_is_ambiguous_with_provenance(up, car
+          +ol, reader):                                                  
+      208 +    reader.result = Extraction(                               
+      209 +        **{                                                   
+      210 +            **GOOD.model_dump(),                              
+      211 +            "patient_first_name": field("Yuki", evidence="Firs
+          +t: Yuki", page=1),                                            
+      212 +            "patient_last_name": field("Nakamura, Kenji"),    
+      213 +        }                                                     
+      214 +    )                                                         
+      215 +    body = upload(up, carol, make_pdf()).json()               
+      216 +    assert body["status"] == "needs_review"                   
+      217 +    assert body["patient_first_name"] is None                 
+      218 +    assert body["patient_last_name"] == "Nakamura"            
+      219 +    assert body["issues"] == [                                
+      220 +        {                                                     
+      221 +            "field": "patient_first_name",                    
+      222 +            "code": "ambiguous",                              
+      223 +            "raw_value": "Yuki",                              
+      224 +            "evidence": "First: Yuki",                        
+      225 +            "page": 1,                                        
+      226 +        }                                                     
+      227 +    ]                                                         
+      228 +                                                              
+      229 +                                                              
+      230 +def test_ocr_noisy_dob_is_flagged_then_fixed_by_patch(up, caro
+          +l, reader):                                                   
+      231 +    noisy = field("O3/14/1961", evidence="DOB: O3/14/1961", pa
+          +ge=1)                                                         
+      232 +    reader.result = Extraction(**{**GOOD.model_dump(), "patien
+          +t_dob": noisy})                                               
+      233 +    body = upload(up, carol, make_pdf()).json()               
+      234 +    assert body["patient_dob"] is None                        
+      235 +    assert body["status"] == "needs_review"                   
+      236 +    assert body["issues"] == [                                
+      237 +        {                                                     
+      238 +            "field": "patient_dob",                           
+      239 +            "code": "ocr_suspect",                            
+      240 +            "raw_value": "O3/14/1961",                        
+      241 +            "evidence": "DOB: O3/14/1961",                    
+      242 +            "page": 1,                                        
+      243 +        }                                                     
+      244 +    ]                                                         
+      245 +    r = up.patch(f"/orders/{body['id']}", json={"patient_dob":
+          + "03/14/1961"}, headers=carol)                                
+      246 +    assert r.status_code == 200                               
+      247 +    assert r.json()["patient_dob"] == "1961-03-14"            
+      248 +    assert r.json()["issues"] == []                           
+      249 +    assert r.json()["status"] == "complete"                   
+      250 +                                                              
+      251 +                                                              
+      252 +def test_patch_clears_only_edited_fields_issues(up, carol, rea
+          +der):                                                         
+      253 +    reader.result = Extraction(                               
+      254 +        **{**GOOD.model_dump(), "patient_dob": field("O3/14/19
+          +61"), "provider_npi": None}                                   
+      255 +    )                                                         
+      256 +    body = upload(up, carol, make_pdf()).json()               
+      257 +    assert {i["field"] for i in body["issues"]} == {"patient_d
+          +ob", "provider_npi"}                                          
+      258 +    r = up.patch(f"/orders/{body['id']}", json={"patient_dob":
+          + "03/14/1961"}, headers=carol)                                
+      259 +    assert [(i["field"], i["code"]) for i in r.json()["issues"
+          +]] == [("provider_npi", "missing")]                           
+      260 +    assert r.json()["status"] == "needs_review"               
+      261 +                                                              
+      262 +                                                              
+      263 +def test_patch_name_split_clears_both_name_issues(up, carol, r
+          +eader):                                                       
+      264 +    reader.result = Extraction(                               
+      265 +        **{**GOOD.model_dump(), "patient_first_name": None, "p
+          +atient_last_name": None}                                      
+      266 +    )                                                         
+      267 +    body = upload(up, carol, make_pdf()).json()               
+      268 +    assert {i["field"] for i in body["issues"]} == {"patient_f
+          +irst_name", "patient_last_name"}                              
+      269 +    r = up.patch(                                             
+      270 +        f"/orders/{body['id']}", json={"patient_last_name": "N
+          +akamura, Kenji"}, headers=carol                               
+      271 +    )                                                         
+      272 +    assert r.status_code == 200                               
+      273 +    assert r.json()["issues"] == []                           
+      274 +    assert r.json()["status"] == "complete"                   
+      275 +                                                              
+      276 +                                                              
+      277 +def test_invalid_patch_keeps_uploaded_issues(up, carol, reader
+          +):                                                            
+      278 +    reader.result = Extraction(**{**GOOD.model_dump(), "patien
+          +t_dob": field("O3/14/1961")})                                 
+      279 +    body = upload(up, carol, make_pdf()).json()               
+      280 +    r = up.patch(f"/orders/{body['id']}", json={"patient_dob":
+          + "O3/14/1961"}, headers=carol)                                
+      281 +    assert r.status_code == 422                               
+      282 +    order = up.get(f"/orders/{body['id']}", headers=carol).jso
+          +n()                                                           
+      283 +    assert order == body                                      
+      284 +                                                              
+      285 +                                                              
+      286  # --- file checks: rejected before the model is called ---
+      287 
+      288 
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Failing as expected (tests pinning already-correct PATCH behavior pass). Now
+  the implementation:
+
+⏺ Bash(uv run python - <<'EOF'
+      from pathlib import Path…)
+  ⎿  'O3/14/1961' Result(value=None, issue=<IssueCode.ocr_suspect: 'ocr_sus
+     pect'>)
+     '03 .14. 1961' Result(value=datetime.date(1961, 3, 14), issue=None)
+     … +14 lines (ctrl+o to expand)
+  ⎿  Updated app/validators.py +28 -2
+      19      invalid_npi_checksum = "invalid_npi_checksum"
+      20      implausible_date = "implausible_date"
+      21      ambiguous = "ambiguous"
+      22 +    ocr_suspect = "ocr_suspect"                                
+      23 
+      24 
+      25  ISSUE_MESSAGES = {
+     ...
+      28      IssueCode.invalid_npi_checksum: "NPI check digit is invalid
+          ",
+      29      IssueCode.implausible_date: "Date is in the future or more 
+          than 120 years ago",
+      30      IssueCode.ambiguous: "Conflicting values in the document",
+      31 +    IssueCode.ocr_suspect: "Letters where digits are expected (
+         +likely a scan error), not corrected",                          
+      32  }
+      33 
+      34 
+     ...
+      101  MAX_AGE_YEARS = 120
+      102 
+      103 
+      102 -def _parse_date(text: str) -> date | None:                    
+      104 +# Letters a scan commonly produces in place of digits (O for 0
+          +, l or I for 1).                                              
+      105 +OCR_DIGIT_LOOKALIKES = "OoQDIl|"                              
+      106 +_DIGITISH = rf"[\d{re.escape(OCR_DIGIT_LOOKALIKES)}]"         
+      107 +_NUMERIC_DATE_SHAPE = re.compile(                             
+      108 +    rf"{_DIGITISH}{{1,2}}([/.-]){_DIGITISH}{{1,2}}\1{_DIGITISH
+          +}{{4}}"                                                       
+      109 +    rf"|{_DIGITISH}{{4}}([/.-]){_DIGITISH}{{1,2}}\2{_DIGITISH}
+          +{{1,2}}"                                                      
+      110 +)                                                             
+      111 +                                                              
+      112 +                                                              
+      113 +def _clean_date_text(text: str) -> str:                       
+      114      text = re.sub(r"(?<=[A-Za-z])\.", "", text)  # "Apr." -> "
+           Apr"
+      115      text = " ".join(text.replace(",", " ").split())
+      116 +    return re.sub(r"\s*([/-]|(?<=\d)\s*\.(?=\s*\d))\s*", lambd
+          +a m: m.group(1).strip(), text)                                
+      117 +                                                              
+      118 +                                                              
+      119 +def _looks_like_ocr_noise(text: str) -> bool:                 
+      120 +    """A numeric date with look-alike letters in digit positio
+          +ns, e.g. "O3/14/1961".                                        
+      121 +                                                              
+      122 +    Only used to pick a clearer issue code. The letters are ne
+          +ver replaced.                                                 
+      123 +    """                                                       
+      124 +    return bool(_NUMERIC_DATE_SHAPE.fullmatch(text)) and any(c
+          +.isalpha() for c in text)                                     
+      125 +                                                              
+     … +17 lines (ctrl+o to expand)
+
+⏺ Bug: the "Apr." period-stripping eats the period after a lone O. Restricting
+  it to month-like letter runs and simplifying the separator cleanup:
+
+⏺ Bash(uv run python - <<'EOF'
+      from pathlib import Path…)
+  ⎿  'O7.2O.1984' Result(value=None, issue=<IssueCode.ocr_suspect: 'ocr_sus
+     pect'>)
+     '03 .14. 1961' Result(value=datetime.date(1961, 3, 14), issue=None)
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated app/validators.py +2 -2
+      111 
+      112 
+      113  def _clean_date_text(text: str) -> str:
+      114 -    text = re.sub(r"(?<=[A-Za-z])\.", "", text)  # "Apr." -> "
+          -Apr"                                                          
+      114 +    text = re.sub(r"(?<=[A-Za-z]{3})\.", "", text)  # "Apr." -
+          +> "Apr", "Sept." -> "Sept"                                    
+      115      text = " ".join(text.replace(",", " ").split())
+      116 -    return re.sub(r"\s*([/-]|(?<=\d)\s*\.(?=\s*\d))\s*", lambd
+          -a m: m.group(1).strip(), text)                                
+      116 +    return re.sub(r"\s*([/.-])\s*", r"\1", text)  # "03 / 14 /
+          + 1961" -> "03/14/1961"                                        
+      117 
+      118 
+      119  def _looks_like_ocr_noise(text: str) -> bool:
+
+⏺ Now the name split in validate_fields:
+
+⏺ Bash(uv run python - <<'EOF'
+      from pathlib import Path…)
+  ⎿  FAILED tests/test_orders.py::test_list_filters_by_status
+     FAILED tests/test_orders.py::test_status_filter_with_pagination
+     FAILED tests/test_orders.py::test_unknown_status_filter_is_422
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated app/validators.py +66 -4
+      221      return _check_name(name, PROVIDER_NAME_MAX, extra_chars=",
+           ")
+      222 
+      223 
+      224 +# --- "LAST, FIRST" patient names ---                         
+      225 +                                                              
+      226 +PATIENT_NAME_FIELDS = ("patient_first_name", "patient_last_nam
+          +e")                                                           
+      227 +                                                              
+      228 +                                                              
+      229 +def _is_initial(token: str) -> bool:                          
+      230 +    return len(token.rstrip(".")) == 1 and token[0].isalpha() 
+      231 +                                                              
+      232 +                                                              
+      233 +def split_last_first(raw: str) -> tuple[str, str] | None:     
+      234 +    """Split "DOE, JANE M" into ("JANE", "DOE"). Returns None 
+          +unless there is exactly one                                   
+      235 +    comma with text on both sides. A trailing middle initial i
+          +s dropped from the first                                      
+      236 +    name, but a lone initial is kept as the first name. Case i
+          +s kept as written.                                            
+      237 +    """                                                       
+      238 +    parts = [" ".join(p.split()) for p in raw.split(",")]     
+      239 +    if len(parts) != 2 or not all(parts):                     
+      240 +        return None                                           
+      241 +    last, first = parts                                       
+      242 +    tokens = first.split()                                    
+      243 +    if len(tokens) > 1 and _is_initial(tokens[-1]):           
+      244 +        tokens.pop()                                          
+      245 +    return " ".join(tokens), last                             
+      246 +                                                              
+      247 +                                                              
+      248 +def _resolve_patient_names(raw: Mapping[str, object]) -> tuple
+          +[dict[str, object], list[Issue]]:                             
+      249 +    """Fill both name fields from any "LAST, FIRST" value amon
+          +g them.                                                       
+      250 +                                                              
+      251 +    Every reading of a field (its own value and any split) mus
+          +t agree, ignoring case.                                       
+      252 +    When they don't, the field gets an `ambiguous` issue and n
+          +o value is picked.                                            
+      253 +    Returns the raw values to validate and the ambiguous issue
+          +s.                                                            
+      254 +    """                                                       
+      255 +    out = dict(raw)                                           
+      256 +    splits = {}                                               
+      257 +    for field in PATIENT_NAME_FIELDS:                         
+      258 +        value = raw.get(field)                                
+      259 +        if isinstance(value, str) and "," in value:           
+      260 +            parts = split_last_first(value)                   
+     … +49 lines (ctrl+o to expand)
+
+⏺ Validators done. Now the status filter:
+
+⏺ Bash(uv run python - <<'EOF'
+      from pathlib import Path…)
+  ⎿  ......................................................................
+     .. [ 34%]
+     ......................................................................
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated app/routers/orders.py +15 -8
+       6  from app.db import get_session
+       7  from app.errors import FieldValidationError
+       8  from app.extraction import ExtractionError, PdfReader
+       9 -from app.models import Order, OrderCreate, OrderRead, OrderUpda
+         -te, User, derive_status, utcnow                                
+       9 +from app.models import (                                       
+      10 +    Order,                                                     
+      11 +    OrderCreate,                                               
+      12 +    OrderRead,                                                 
+      13 +    OrderStatus,                                               
+      14 +    OrderUpdate,                                               
+      15 +    User,                                                      
+      16 +    derive_status,                                             
+      17 +    utcnow,                                                    
+      18 +)                                                              
+      19  from app.security import get_current_user
+      20  from app.upload import get_reader, read_pdf, to_order_values
+      21  from app.validators import IssueCode, validate_fields
+     ...
+      110  def list_orders(
+      111      limit: int = Query(50, ge=1, le=200),
+      112      offset: int = Query(0, ge=0),
+      113 +    status: OrderStatus | None = Query(None, description="Only
+          + orders with this status"),                                   
+      114      session: Session = Depends(get_session),
+      115      user: User = Depends(get_current_user),
+      116  ) -> list[Order]:
+      107 -    stmt = (                                                  
+      108 -        select(Order)                                         
+      109 -        .where(Order.owner_id == user.id)                     
+      110 -        .order_by(Order.id.desc())                            
+      111 -        .offset(offset)                                       
+      112 -        .limit(limit)                                         
+      113 -    )                                                         
+      117 +    stmt = select(Order).where(Order.owner_id == user.id)     
+      118 +    if status is not None:                                    
+      119 +        stmt = stmt.where(Order.status == status)             
+      120 +    stmt = stmt.order_by(Order.id.desc()).offset(offset).limit
+          +(limit)                                                       
+      121      return list(session.exec(stmt).all())
+      122 
+      123 
+  ⎿  Updated tests/test_orders.py +3 -1
+      80 
+      81 
+      82  def _make(client, headers, n_complete: int, n_review: int) -> t
+          uple[list[int], list[int]]:
+      83 -    done = [client.post("/orders", json=FULL, headers=headers).
+         -json()["id"] for _ in range(n_complete)]                       
+      83 +    done = [                                                   
+      84 +        client.post("/orders", json=FULL, headers=headers).json
+         +()["id"] for _ in range(n_complete)                            
+      85 +    ]                                                          
+      86      todo = [client.post("/orders", json={}, headers=headers).js
+          on()["id"] for _ in range(n_review)]
+      87      return done, todo
+      88 
+
+⏺ Passing. One cleanup: the status query param shadows FastAPI's status module
+  inside the router; renaming it with an alias.
+
+⏺ Bash(sed -i '' 's/    status: OrderStatus | None = Query(None,
+      description="Only orders with this status"),/    status_filter:
+      OrderStatus | None = Query(\n        N…)
+  ⎿  def list_orders(
+         limit: int = Query(50, ge=1, le=200),
+         offset: int = Query(0, ge=0),
+     … +21 lines (ctrl+o to expand)
+  ⎿  Updated app/routers/orders.py +5 -3
+      110  def list_orders(
+      111      limit: int = Query(50, ge=1, le=200),
+      112      offset: int = Query(0, ge=0),
+      113 -    status: OrderStatus | None = Query(None, description="Only
+          - orders with this status"),                                   
+      113 +    status_filter: OrderStatus | None = Query(                
+      114 +        None, alias="status", description="Only orders with th
+          +is status"                                                    
+      115 +    ),                                                        
+      116      session: Session = Depends(get_session),
+      117      user: User = Depends(get_current_user),
+      118  ) -> list[Order]:
+      119      stmt = select(Order).where(Order.owner_id == user.id)
+      118 -    if status is not None:                                    
+      119 -        stmt = stmt.where(Order.status == status)             
+      120 +    if status_filter is not None:                             
+      121 +        stmt = stmt.where(Order.status == status_filter)      
+      122      stmt = stmt.order_by(Order.id.desc()).offset(offset).limit
+           (limit)
+      123      return list(session.exec(stmt).all())
+      124 
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Now the README (endpoints, checks, issue codes, ambiguous note, known limits,
+  test count 154 → 207):
+
+⏺ Bash(uv run python - <<'EOF'
+      from pathlib import Path…)
+  ⎿  113:To fix an order, send the corrected value with `PATCH`. The servic
+     e checks the value, clears the issue for that field and works out the
+     status again:
+     … +12 lines (ctrl+o to expand)
+  ⎿  Updated README.md +12 -7
+      129  | `POST` | `/auth/token` | Logs in with form fields `username`
+            (your email) and `password`, and returns `{access_token, toke
+           n_type}` | `200` |
+      130  | `POST` | `/orders/upload` | Takes a PDF as the multipart fie
+           ld `file`, reads the fields and saves an order | `201` |
+      131  | `POST` | `/orders` | Creates an order from JSON. Any field c
+           an be left out | `201` |
+      132 -| `GET` | `/orders` | Lists your orders, with `?limit=` and `?
+          -offset=` | `200` |                                            
+      132 +| `GET` | `/orders` | Lists your orders, newest first, with `?
+          +limit=`, `?offset=` and `?status=complete` or `?status=needs_r
+          +eview`. Any other status is a `422` | `200` |                 
+      133  | `GET` | `/orders/{id}` | Gets one of your orders | `200` |
+      134 -| `PATCH` | `/orders/{id}` | Changes the fields you send, chec
+          -ks them again and works out the status again | `200` |        
+      134 +| `PATCH` | `/orders/{id}` | Checks the fields you send, saves
+          + them, clears the issues for those fields and works out the st
+          +atus again. Issues on fields you didn't send stay | `200` |   
+      135  | `DELETE` | `/orders/{id}` | Deletes an order | `204` |
+      136 
+      137  An order has the five fields, plus `id`, `status`, `issues`, `
+           created_at` and `updated_at`. The server sets `status` and `is
+           sues`. If a client sends them, they are ignored.
+     ...
+      143  1. **Gemini reads.** For each field, Gemini returns the text e
+           xactly as written, the line it came from and the page number.
+           The instructions tell it to pick the ordering provider, never
+           the referring one, to copy text without fixing it, and to retu
+           rn nothing when a value is missing, unclear or conflicting.
+      144  2. **Python checks.** The checks always give the same answer f
+           or the same input:
+      145     - **Names** may contain letters, spaces, apostrophes, hyphe
+           ns and periods, so `O'Brien`, `Smith-Jones` and `José` all pas
+           s. Digits and other symbols fail. Credentials such as MD, DPM,
+            NP and PA-C are removed from the provider's name.
+      146 -   - **Date of birth** must be a real date written month first
+          -, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-f
+          -irst dates like `25/12/1950` and two-digit years like `04/02/5
+          -0` are rejected rather than guessed. Dates in the future or mo
+          -re than 120 years ago are rejected too.                       
+      146 +   - **A patient name written as `LAST, FIRST`**, such as `DOE
+          +, JANE M`, in either name field fills both: last name `DOE`, f
+          +irst name `JANE`. A trailing middle initial is dropped, and th
+          +e case is kept as written. If the other name field disagrees (
+          +ignoring case), that field is left empty with an `ambiguous` i
+          +ssue instead of picking one. A name with more than one comma, 
+          +or nothing on one side of it, fails as `invalid_format`.      
+      147 +   - **Date of birth** must be a real date written month first
+          +, such as `04/02/1950`, `1950-04-02` or `April 2, 1950`. Day-f
+          +irst dates like `25/12/1950` and two-digit years like `04/02/5
+          +0` are rejected rather than guessed. Dates in the future or mo
+          +re than 120 years ago are rejected too. Stray spaces around th
+          +e separators, as in `03 / 14 / 1961`, are removed. A date with
+          + letters where digits belong, such as `O3/14/1961` (letter O) 
+          +or `03/l4/1961` (letter l), is flagged as `ocr_suspect`: the l
+          +etters are never swapped for digits.                          
+      148     - **NPI** must be 10 digits with a valid check digit. Space
+           s and dashes are removed, and nothing else is changed.
+      149  3. **A value that fails is never fixed.** The field is saved e
+           mpty, and the order gets an issue `{field, code, raw_value, ev
+           idence, page}` that keeps the original text. Long text in an i
+           ssue is cut to 500 characters, and a page number outside the d
+           ocument is dropped.
+      150  4. **Status is worked out, never set.** An order is `complete`
+            only when all five fields have values and there are no issues
+           . Otherwise it is `needs_review`.
+     ...
+      159  | `invalid_format` | Not a usable name, date or 10-digit NPI |
+      160  | `invalid_npi_checksum` | 10 digits, but the check digit is w
+           rong |
+      161  | `implausible_date` | Date of birth is in the future or more
+           than 120 years ago |
+      162 +| `ocr_suspect` | Date of birth has letters where digits belon
+          +g, such as `O3/14/1961`, likely a scanning error. Not correcte
+          +d |                                                           
+      163 +| `ambiguous` | A `LAST, FIRST` patient name disagrees with th
+          +e other name field |                                          
+      164 
+      162 -`ambiguous` is also defined in the code, but nothing produces 
+          -it yet. When a document gives conflicting values, Gemini is to
+          -ld to return nothing, so the field shows up as `missing`.     
+      165 +Other conflicting values aren't flagged as `ambiguous`. When a
+          + document gives conflicting values, Gemini is told to return n
+          +othing, so the field shows up as `missing`.                   
+      166 
+      167  ## Errors
+      168 
+     ...
+      188  The tests need no API key and no network:
+      189 
+      190  ```bash
+      188 -uv run pytest       # 154 tests                               
+      191 +uv run pytest       # 207 tests                               
+      192  uv run ruff check   # lint
+      193  ```
+      194 
+      195  The tests never read `.env`, block every network connection, u
+           se a fresh in-memory database for each test, and replace Gemin
+           i with a fake. They cover:
+     … +17 lines (ctrl+o to expand)
+
+⏺ Bash(sed -i '' 's/| `422` | `validation_error` | The request body is invalid,
+      the file is missing,/| `422` | `validation_error` | The request body or a
+      query value (…)
+  ⎿  178:| `422` | `validation_error` | The request body or a query value (
+     such as `?status=`) is invalid, the file is missing, or a `POST`/`PATC
+     H` value fails a check. `detail` lists every failing field, with its i
+     … +11 lines (ctrl+o to expand)
+  ⎿  Updated README.md +1 -1
+      175  | `409` | `conflict` | The email is already registered (case d
+           oesn't matter) |
+      176  | `413` | `content_too_large` | The file is over 14 MB |
+      177  | `415` | `unsupported_media_type` | The file is not a PDF. Th
+           e service checks the file's contents, not its name or declared
+            type |
+      178 -| `422` | `validation_error` | The request body is invalid, th
+          -e file is missing, or a `POST`/`PATCH` value fails a check. `d
+          -etail` lists every failing field, with its issue code |       
+      178 +| `422` | `validation_error` | The request body or a query val
+          +ue (such as `?status=`) is invalid, the file is missing, or a 
+          +`POST`/`PATCH` value fails a check. `detail` lists every faili
+          +ng field, with its issue code |                               
+      179  | `422` | `unprocessable_content` | The PDF is empty, encrypte
+           d, unreadable, has no pages or has more than 50 pages |
+      180  | `502` | `bad_gateway` | Gemini returned a reply that doesn't
+            match the expected format, or rejected the request |
+      181  | `503` | `service_unavailable` | `GEMINI_API_KEY` is not set,
+            or Gemini is unavailable or rate-limited after a retry |
+
+⏺ All four changes are in, with tests written first. uv run pytest passes (207
+  tests, up from 154) and uv run ruff check is clean. Nothing is committed.
+
+  Before the change, 2 of your 4 asks already worked:
+  - PATCH already re-checked the fields you send, cleared their issues and
+    recomputed status. I added tests that lock this in (including on uploaded
+    orders), so those passed from the start rather than failing first.
+  - O3/14/1961 was already rejected, but only as a generic invalid_format. Its
+    new tests failed until I gave it its own issue code.
+
+  1. Splitting "DOE, JANE M" (app/validators.py)
+  - A patient name written as one comma followed by text, in either name field,
+    now fills both: last name DOE, first name JANE. A trailing middle initial is
+    dropped, and capitals are kept as written.
+  - This runs inside validate_fields, so uploads, POST and PATCH all do it. A
+    PATCH that sends only patient_last_name: "Patel, Ravi" sets both names.
+  - If the other name field disagrees (ignoring case), that field is left empty
+    with an ambiguous issue instead of picking one. Nothing produced that code
+    before.
+  - A name with two commas, or nothing on one side of the comma, is still
+    rejected as invalid_format. Names without a comma are never split.
+
+  2. OCR-noisy dates
+  - Flagged: a numeric date with look-alike letters where digits belong
+    (O3/14/1961, 03/l4/1961, O9/O9/2OO1) gets the new code ocr_suspect. The
+    letters are never swapped for digits, following the project rule that
+    invalid input is never repaired, and the raw text is kept in the issue.
+  - Parsed: stray spaces around separators (03 / 14 / 1961). Removing them only
+    cleans separators and changes no characters.
+  - Bug found and fixed along the way: the code that strips the period from
+    "Apr." would also have eaten the period after a lone O (in O7.2O.1984). It
+    now only strips after month-like words of three or more letters.
+
+  3. PATCH: no code change needed (see above).
+
+  4. GET /orders?status= (app/routers/orders.py)
+  - Accepts complete or needs_review and still only shows your own orders. It
+    works with limit and offset.
+  - Any other value returns a 422 validation_error.
+
+  README: I updated the endpoint table, the validation rules, the issue codes
+  (ocr_suspect, and ambiguous is now produced), the errors table, the known
+  limits and the test count.
+
+  Not done:
+  - I didn't change the Gemini prompt. That avoids altering the sample result
+    you checked by hand, and the split works however Gemini returns a
+    comma-style name.
+  - ocr_suspect only covers dates of birth. Letters in an NPI are still reported
+    as invalid_format.
+  - Sept. 3, 1961 was already rejected before this change and still is.
+
+✻ Brewed for 4m 4s · done 1:40 AM

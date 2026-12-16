@@ -6,7 +6,16 @@ from sqlmodel import Session, select
 from app.db import get_session
 from app.errors import FieldValidationError
 from app.extraction import ExtractionError, PdfReader
-from app.models import Order, OrderCreate, OrderRead, OrderUpdate, User, derive_status, utcnow
+from app.models import (
+    Order,
+    OrderCreate,
+    OrderRead,
+    OrderStatus,
+    OrderUpdate,
+    User,
+    derive_status,
+    utcnow,
+)
 from app.security import get_current_user
 from app.upload import get_reader, read_pdf, to_order_values
 from app.validators import IssueCode, validate_fields
@@ -101,16 +110,16 @@ def create_order(
 def list_orders(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    status_filter: OrderStatus | None = Query(
+        None, alias="status", description="Only orders with this status"
+    ),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[Order]:
-    stmt = (
-        select(Order)
-        .where(Order.owner_id == user.id)
-        .order_by(Order.id.desc())
-        .offset(offset)
-        .limit(limit)
-    )
+    stmt = select(Order).where(Order.owner_id == user.id)
+    if status_filter is not None:
+        stmt = stmt.where(Order.status == status_filter)
+    stmt = stmt.order_by(Order.id.desc()).offset(offset).limit(limit)
     return list(session.exec(stmt).all())
 
 

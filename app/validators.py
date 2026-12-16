@@ -19,6 +19,7 @@ class IssueCode(StrEnum):
     invalid_npi_checksum = "invalid_npi_checksum"
     implausible_date = "implausible_date"
     ambiguous = "ambiguous"
+    ocr_suspect = "ocr_suspect"
 
 
 ISSUE_MESSAGES = {
@@ -27,6 +28,7 @@ ISSUE_MESSAGES = {
     IssueCode.invalid_npi_checksum: "NPI check digit is invalid",
     IssueCode.implausible_date: "Date is in the future or more than 120 years ago",
     IssueCode.ambiguous: "Conflicting values in the document",
+    IssueCode.ocr_suspect: "Letters where digits are expected (likely a scan error), not corrected",
 }
 
 
@@ -99,9 +101,30 @@ DOB_FORMATS = (
 MAX_AGE_YEARS = 120
 
 
-def _parse_date(text: str) -> date | None:
-    text = re.sub(r"(?<=[A-Za-z])\.", "", text)  # "Apr." -> "Apr"
+# Letters a scan commonly produces in place of digits (O for 0, l or I for 1).
+OCR_DIGIT_LOOKALIKES = "OoQDIl|"
+_DIGITISH = rf"[\d{re.escape(OCR_DIGIT_LOOKALIKES)}]"
+_NUMERIC_DATE_SHAPE = re.compile(
+    rf"{_DIGITISH}{{1,2}}([/.-]){_DIGITISH}{{1,2}}\1{_DIGITISH}{{4}}"
+    rf"|{_DIGITISH}{{4}}([/.-]){_DIGITISH}{{1,2}}\2{_DIGITISH}{{1,2}}"
+)
+
+
+def _clean_date_text(text: str) -> str:
+    text = re.sub(r"(?<=[A-Za-z]{3})\.", "", text)  # "Apr." -> "Apr", "Sept." -> "Sept"
     text = " ".join(text.replace(",", " ").split())
+    return re.sub(r"\s*([/.-])\s*", r"\1", text)  # "03 / 14 / 1961" -> "03/14/1961"
+
+
+def _looks_like_ocr_noise(text: str) -> bool:
+    """A numeric date with look-alike letters in digit positions, e.g. "O3/14/1961".
+
+    Only used to pick a clearer issue code. The letters are never replaced.
+    """
+    return bool(_NUMERIC_DATE_SHAPE.fullmatch(text)) and any(c.isalpha() for c in text)
+
+
+def _parse_date(text: str) -> date | None:
     for fmt in DOB_FORMATS:
         try:
             return datetime.strptime(text, fmt).date()
@@ -123,8 +146,11 @@ def validate_dob(raw: object, today: date | None = None) -> Result:
     elif isinstance(raw, date):
         dob = raw
     else:
-        dob = _parse_date(str(raw).strip())
+        text = _clean_date_text(str(raw).strip())
+        dob = _parse_date(text)
         if dob is None:
+            if _looks_like_ocr_noise(text):
+                return Result(None, IssueCode.ocr_suspect)
             return Result(None, IssueCode.invalid_format)
     if dob > today or _age(dob, today) > MAX_AGE_YEARS:
         return Result(None, IssueCode.implausible_date)
@@ -195,6 +221,64 @@ def validate_provider_name(raw: object) -> Result:
     return _check_name(name, PROVIDER_NAME_MAX, extra_chars=",")
 
 
+# --- "LAST, FIRST" patient names ---
+
+PATIENT_NAME_FIELDS = ("patient_first_name", "patient_last_name")
+
+
+def _is_initial(token: str) -> bool:
+    return len(token.rstrip(".")) == 1 and token[0].isalpha()
+
+
+def split_last_first(raw: str) -> tuple[str, str] | None:
+    """Split "DOE, JANE M" into ("JANE", "DOE"). Returns None unless there is exactly one
+    comma with text on both sides. A trailing middle initial is dropped from the first
+    name, but a lone initial is kept as the first name. Case is kept as written.
+    """
+    parts = [" ".join(p.split()) for p in raw.split(",")]
+    if len(parts) != 2 or not all(parts):
+        return None
+    last, first = parts
+    tokens = first.split()
+    if len(tokens) > 1 and _is_initial(tokens[-1]):
+        tokens.pop()
+    return " ".join(tokens), last
+
+
+def _resolve_patient_names(raw: Mapping[str, object]) -> tuple[dict[str, object], list[Issue]]:
+    """Fill both name fields from any "LAST, FIRST" value among them.
+
+    Every reading of a field (its own value and any split) must agree, ignoring case.
+    When they don't, the field gets an `ambiguous` issue and no value is picked.
+    Returns the raw values to validate and the ambiguous issues.
+    """
+    out = dict(raw)
+    splits = {}
+    for field in PATIENT_NAME_FIELDS:
+        value = raw.get(field)
+        if isinstance(value, str) and "," in value:
+            parts = split_last_first(value)
+            if parts is not None:
+                splits[field] = (value, parts)
+    if not splits:
+        return out, []
+
+    issues: list[Issue] = []
+    for index, field in enumerate(PATIENT_NAME_FIELDS):
+        own = raw.get(field)
+        readings: list[str] = []
+        if field not in splits and not _blank(own):
+            readings.append(" ".join(str(own).split()))
+        readings += [parts[index] for _, parts in splits.values()]
+        if len({r.casefold() for r in readings}) > 1:
+            source = own if not _blank(own) else next(iter(splits.values()))[0]
+            issues.append(Issue(field=field, code=IssueCode.ambiguous, raw_value=str(source)))
+            out.pop(field, None)
+        else:
+            out[field] = readings[0]
+    return out, issues
+
+
 # --- Whole order ---
 
 VALIDATORS: dict[str, Callable[..., Result]] = {
@@ -211,11 +295,13 @@ def validate_fields(
 ) -> tuple[dict[str, Any], list[Issue]]:
     """Validate the order fields present in `raw`.
 
-    Returns the values to store (None for anything missing or invalid) and one
-    issue per such field, keeping the raw value for a reviewer.
+    A patient name written as "LAST, FIRST" fills both name fields (see
+    `_resolve_patient_names`). Returns the values to store (None for anything missing,
+    invalid or ambiguous) and one issue per such field, keeping the raw value for a reviewer.
     """
-    values: dict[str, Any] = {}
-    issues: list[Issue] = []
+    original = raw
+    raw, issues = _resolve_patient_names(raw)
+    values: dict[str, Any] = {i.field: None for i in issues}
     for field, raw_value in raw.items():
         validator = VALIDATORS.get(field)
         if validator is None:
@@ -226,6 +312,8 @@ def validate_fields(
             result = validator(raw_value)
         values[field] = result.value
         if result.issue is not None:
+            if field in original and not _blank(original[field]):
+                raw_value = original[field]  # keep what was written, not a split part
             raw_text = None if raw_value is None else str(raw_value)
             issues.append(Issue(field=field, code=result.issue, raw_value=raw_text))
     return values, issues

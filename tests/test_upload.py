@@ -192,6 +192,97 @@ def test_issues_on_uploaded_order_clear_after_patch(up, carol, reader):
     assert r.json()["issues"] == []
 
 
+def test_last_comma_first_name_is_split(up, carol, reader):
+    whole = field("NAKAMURA, KENJI T", evidence="Patient: NAKAMURA, KENJI T")
+    reader.result = Extraction(
+        **{**GOOD.model_dump(), "patient_first_name": None, "patient_last_name": whole}
+    )
+    body = upload(up, carol, make_pdf()).json()
+    assert body["patient_first_name"] == "KENJI"
+    assert body["patient_last_name"] == "NAKAMURA"
+    assert body["status"] == "complete"
+    assert body["issues"] == []
+
+
+def test_conflicting_name_is_ambiguous_with_provenance(up, carol, reader):
+    reader.result = Extraction(
+        **{
+            **GOOD.model_dump(),
+            "patient_first_name": field("Yuki", evidence="First: Yuki", page=1),
+            "patient_last_name": field("Nakamura, Kenji"),
+        }
+    )
+    body = upload(up, carol, make_pdf()).json()
+    assert body["status"] == "needs_review"
+    assert body["patient_first_name"] is None
+    assert body["patient_last_name"] == "Nakamura"
+    assert body["issues"] == [
+        {
+            "field": "patient_first_name",
+            "code": "ambiguous",
+            "raw_value": "Yuki",
+            "evidence": "First: Yuki",
+            "page": 1,
+        }
+    ]
+
+
+def test_ocr_noisy_dob_is_flagged_then_fixed_by_patch(up, carol, reader):
+    noisy = field("O3/14/1961", evidence="DOB: O3/14/1961", page=1)
+    reader.result = Extraction(**{**GOOD.model_dump(), "patient_dob": noisy})
+    body = upload(up, carol, make_pdf()).json()
+    assert body["patient_dob"] is None
+    assert body["status"] == "needs_review"
+    assert body["issues"] == [
+        {
+            "field": "patient_dob",
+            "code": "ocr_suspect",
+            "raw_value": "O3/14/1961",
+            "evidence": "DOB: O3/14/1961",
+            "page": 1,
+        }
+    ]
+    r = up.patch(f"/orders/{body['id']}", json={"patient_dob": "03/14/1961"}, headers=carol)
+    assert r.status_code == 200
+    assert r.json()["patient_dob"] == "1961-03-14"
+    assert r.json()["issues"] == []
+    assert r.json()["status"] == "complete"
+
+
+def test_patch_clears_only_edited_fields_issues(up, carol, reader):
+    reader.result = Extraction(
+        **{**GOOD.model_dump(), "patient_dob": field("O3/14/1961"), "provider_npi": None}
+    )
+    body = upload(up, carol, make_pdf()).json()
+    assert {i["field"] for i in body["issues"]} == {"patient_dob", "provider_npi"}
+    r = up.patch(f"/orders/{body['id']}", json={"patient_dob": "03/14/1961"}, headers=carol)
+    assert [(i["field"], i["code"]) for i in r.json()["issues"]] == [("provider_npi", "missing")]
+    assert r.json()["status"] == "needs_review"
+
+
+def test_patch_name_split_clears_both_name_issues(up, carol, reader):
+    reader.result = Extraction(
+        **{**GOOD.model_dump(), "patient_first_name": None, "patient_last_name": None}
+    )
+    body = upload(up, carol, make_pdf()).json()
+    assert {i["field"] for i in body["issues"]} == {"patient_first_name", "patient_last_name"}
+    r = up.patch(
+        f"/orders/{body['id']}", json={"patient_last_name": "Nakamura, Kenji"}, headers=carol
+    )
+    assert r.status_code == 200
+    assert r.json()["issues"] == []
+    assert r.json()["status"] == "complete"
+
+
+def test_invalid_patch_keeps_uploaded_issues(up, carol, reader):
+    reader.result = Extraction(**{**GOOD.model_dump(), "patient_dob": field("O3/14/1961")})
+    body = upload(up, carol, make_pdf()).json()
+    r = up.patch(f"/orders/{body['id']}", json={"patient_dob": "O3/14/1961"}, headers=carol)
+    assert r.status_code == 422
+    order = up.get(f"/orders/{body['id']}", headers=carol).json()
+    assert order == body
+
+
 # --- file checks: rejected before the model is called ---
 
 

@@ -210,3 +210,125 @@ def test_issue_to_dict():
         "evidence": None,
         "page": None,
     }
+
+
+# --- "LAST, FIRST" patient names ---
+
+NAMES = ("patient_first_name", "patient_last_name")
+
+
+def _names(raw: dict) -> tuple[dict, list]:
+    values, issues = validate_fields(raw, today=TODAY)
+    return {k: values.get(k) for k in NAMES}, [(i.field, i.code) for i in issues]
+
+
+@pytest.mark.parametrize(
+    ("raw", "first", "last"),
+    [
+        ("DOE, JANE M", "JANE", "DOE"),
+        ("Roe, Ann B.", "Ann", "Roe"),
+        ("Kowalski, Mary Ann", "Mary Ann", "Kowalski"),
+        ("O'Brien-Hale, Siobhan", "Siobhan", "O'Brien-Hale"),
+        ("  Nguyen ,  Bao   T  ", "Bao", "Nguyen"),
+        ("Li, M", "M", "Li"),  # a lone initial is the first name, not dropped
+    ],
+)
+def test_last_comma_first_is_split(raw, first, last):
+    assert _names({"patient_first_name": raw, "patient_last_name": raw}) == (
+        {"patient_first_name": first, "patient_last_name": last},
+        [],
+    )
+
+
+@pytest.mark.parametrize("field", NAMES)
+def test_split_fills_the_other_name_field(field):
+    other = next(f for f in NAMES if f != field)
+    for blank in (None, "", "  "):
+        assert _names({field: "Okafor, Chidi", other: blank}) == (
+            {"patient_first_name": "Chidi", "patient_last_name": "Okafor"},
+            [],
+        )
+    # The other field absent (e.g. a PATCH of one field) is filled too.
+    values, issues = validate_fields({field: "Okafor, Chidi"}, today=TODAY)
+    assert values == {"patient_first_name": "Chidi", "patient_last_name": "Okafor"}
+    assert issues == []
+
+
+def test_split_agreeing_with_other_field_keeps_it():
+    assert _names({"patient_first_name": "Chidi", "patient_last_name": "OKAFOR, CHIDI E"}) == (
+        {"patient_first_name": "Chidi", "patient_last_name": "OKAFOR"},
+        [],
+    )
+
+
+def test_split_conflicting_with_other_field_is_ambiguous():
+    values, issues = validate_fields(
+        {"patient_first_name": "Ngozi", "patient_last_name": "Okafor, Chidi"}, today=TODAY
+    )
+    assert values["patient_first_name"] is None
+    assert values["patient_last_name"] == "Okafor"
+    assert [(i.field, i.code, i.raw_value) for i in issues] == [
+        ("patient_first_name", IssueCode.ambiguous, "Ngozi")
+    ]
+
+
+def test_two_different_comma_names_are_ambiguous():
+    _, issues = _names({"patient_first_name": "Okafor, Chidi", "patient_last_name": "Eze, Chidi"})
+    assert issues == [("patient_last_name", IssueCode.ambiguous)]
+
+
+@pytest.mark.parametrize("raw", ["Okafor, Chidi, Jr", ", Chidi", "Okafor,", ","])
+def test_unsplittable_comma_name_is_invalid(raw):
+    _, issues = _names({"patient_last_name": raw})
+    assert issues == [("patient_last_name", IssueCode.invalid_format)]
+
+
+def test_names_without_comma_are_not_split():
+    assert _names({"patient_first_name": "Chidi Emeka", "patient_last_name": "Okafor"}) == (
+        {"patient_first_name": "Chidi Emeka", "patient_last_name": "Okafor"},
+        [],
+    )
+
+
+# --- OCR noise in dates ---
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "O3/14/1961",  # letter O for zero
+        "o3/14/1961",
+        "03/l4/1961",  # lowercase L for one
+        "03/14/196I",  # capital I for one
+        "O3-14-1961",
+        "1961-O3-14",
+        "O7.2O.1984",
+        "O9/O9/2OO1",
+    ],
+)
+def test_dob_letters_in_digit_positions_are_flagged_not_fixed(raw):
+    assert validate_dob(raw, today=TODAY) == (None, IssueCode.ocr_suspect)
+
+
+@pytest.mark.parametrize(
+    "raw", ["03 / 14 / 1961", "03/14 /1961", "03- 14 -1961", "1961 - 03 - 14", "03 .14. 1961"]
+)
+def test_dob_stray_spaces_around_separators_are_parsed(raw):
+    assert validate_dob(raw, today=TODAY) == (date(1961, 3, 14), None)
+
+
+@pytest.mark.parametrize("raw", ["Oct 3 1961", "3 Oct 1961", "October 3, 1961"])
+def test_dob_month_names_are_not_mistaken_for_ocr_noise(raw):
+    assert validate_dob(raw, today=TODAY) == (date(1961, 10, 3), None)
+
+
+@pytest.mark.parametrize("raw", ["O3/14/61", "XX/14/1961", "O3/14/1961/2"])
+def test_dob_other_noise_stays_invalid_format(raw):
+    assert validate_dob(raw, today=TODAY) == (None, IssueCode.invalid_format)
+
+
+def test_ocr_suspect_keeps_raw_value():
+    _, issues = validate_fields({"patient_dob": "O3/14/1961"}, today=TODAY)
+    assert [(i.field, i.code, i.raw_value) for i in issues] == [
+        ("patient_dob", IssueCode.ocr_suspect, "O3/14/1961")
+    ]
